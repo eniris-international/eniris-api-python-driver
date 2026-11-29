@@ -2,11 +2,12 @@
 from dataclasses import dataclass
 from collections import UserDict
 from collections.abc import Mapping as _Mapping
+import copy as _copy
 from datetime import datetime
 import math
 from typing import Mapping, Union
 
-from eniris.point.namespace import Namespace
+from eniris.point.namespace import Namespace, V1Namespace, V2Namespace, V3Namespace
 
 
 class _ValidatedDict(UserDict):
@@ -46,8 +47,11 @@ class _ValidatedDict(UserDict):
 
         This is what MutableMapping.update does, with the validation inlined: it is
         called by the constructor for every pair, so it avoids three method calls per
-        pair.
+        pair. A subclass with a __setitem__ of its own gets MutableMapping.update
+        itself, which sets every pair with that __setitem__.
         """
+        if type(self).__setitem__ is not _ValidatedDict.__setitem__:
+            return super().update(*args, **kwds)
         if len(args) > 1:
             raise TypeError(f"update expected at most 1 positional argument, got {len(args)}")
         other = args[0] if args else ()
@@ -85,13 +89,20 @@ class _ValidatedDict(UserDict):
 
     def copy(self):
         """Return a copy, of the same class. The pairs are validated already, so they
-        are copied as they are: UserDict.copy would validate every pair again."""
+        are copied as they are: UserDict.copy would validate every pair again. A
+        subclass with a __setitem__ of its own gets UserDict.copy itself, which sets
+        every pair of the copy with that __setitem__."""
+        if type(self).__setitem__ is not _ValidatedDict.__setitem__:
+            return super().copy()
+        return self.__copy__()
+
+    def __copy__(self):
+        """Return a copy, of the same class, for copy.copy: the instance attributes
+        and a copy of the dictionary, as UserDict.__copy__ does"""
         new = self.__class__.__new__(self.__class__)
         new.__dict__.update(self.__dict__)
         new.__dict__["data"] = self.data.copy()
         return new
-
-    __copy__ = copy
 
 
 class TagSet(_ValidatedDict):
@@ -603,9 +614,47 @@ class Point:
 
         Everything a point holds besides its namespace, tag set and field set is
         immutable: a str measurement, str tags, bool, int, float or str fields and a
-        datetime. So a copy of those three is a deep copy, without copy.deepcopy
-        walking every value.
+        datetime. So for a point made of this package's own classes and nothing
+        else, a copy of those three is a deep copy, without copy.deepcopy walking
+        every value. A point with anything else (an attribute of its own, or a
+        namespace, tag set or field set of another class or with attributes of its
+        own) gets what copy.deepcopy does by default: a deep copy of every attribute.
         """
-        result = self.copy()
+        state = self.__dict__
+        if type(self) is Point and state.keys() == _POINT_STATE:
+            namespace, tags, fields = state["_namespace"], state["_tags"], state["_fields"]
+            if (
+                _NAMESPACE_STATE.get(type(namespace)) == namespace.__dict__.keys()
+                and type(tags) is TagSet
+                and tags.__dict__.keys() == _SET_STATE
+                and type(fields) is FieldSet
+                and fields.__dict__.keys() == _SET_STATE
+            ):
+                result = self.copy()
+                memo[id(self)] = result
+                return result
+        cls = type(self)
+        result = cls.__new__(cls)
         memo[id(self)] = result
+        result.__dict__.update(_copy.deepcopy(state, memo))
         return result
+
+    def __init_subclass__(cls, **kwargs):
+        """A subclass of Point gets the deep copy of copy.deepcopy itself, unless it
+        or a class between it and Point defines a __deepcopy__ of its own: the
+        shortcut of Point.__deepcopy__ only knows the attributes of a Point."""
+        super().__init_subclass__(**kwargs)
+        if getattr(cls, "__deepcopy__", None) is Point.__deepcopy__:
+            # copy.deepcopy skips a __deepcopy__ that is None
+            cls.__deepcopy__ = None
+
+
+# The attributes of a Point, of a TagSet or FieldSet and of the namespaces of this
+# package: a point that has these only can be deep-copied with Point.copy()
+_POINT_STATE = frozenset(("_namespace", "_measurement", "_time", "_tags", "_fields"))
+_SET_STATE = frozenset(("data",))
+_NAMESPACE_STATE = {
+    V1Namespace: frozenset(("_database", "_retentionPolicy")),
+    V2Namespace: frozenset(("_organization", "_bucket")),
+    V3Namespace: frozenset(("_name",)),
+}

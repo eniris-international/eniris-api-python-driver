@@ -11,7 +11,7 @@ from collections import OrderedDict, UserDict
 from datetime import datetime, timezone
 
 from eniris.point import Point
-from eniris.point.namespace import V1Namespace
+from eniris.point.namespace import Namespace, V1Namespace
 from eniris.point.point import FieldSet, TagSet
 
 NAMESPACE = {"database": "myDatabase", "retentionPolicy": "myRetentionPolicy"}
@@ -177,6 +177,94 @@ class TestCopies(unittest.TestCase):
     def testPickle(self):
         original = makePoint()
         self.assertIndependentPoint(original, pickle.loads(pickle.dumps(original)))
+
+
+class TestSubclassesAndExtras(unittest.TestCase):
+    """What is not a plain point of this package's own classes is copied as
+    copy.deepcopy and UserDict copy it."""
+
+    def testDeepcopyOfAPointSubclass(self):
+        class SourcedPoint(Point):
+            pass
+
+        original = SourcedPoint(dict(NAMESPACE), "m", TIME, {"id": "a"}, {"v": 1.0})
+        original.sources = ["meter"]
+        duplicate = copy.deepcopy(original)
+        self.assertIs(type(duplicate), SourcedPoint)
+        self.assertEqual(duplicate, original)
+        self.assertEqual(duplicate.sources, ["meter"])
+        self.assertIsNot(duplicate.sources, original.sources)
+        self.assertIsNot(duplicate.tags, original.tags)
+
+    def testDeepcopyOfAPointSubclassWithSlots(self):
+        class SlottedPoint(Point):
+            __slots__ = ("source",)
+
+        original = SlottedPoint(dict(NAMESPACE), "m", TIME, {"id": "a"}, {"v": 1.0})
+        original.source = ["meter"]
+        duplicate = copy.deepcopy(original)
+        self.assertIs(type(duplicate), SlottedPoint)
+        self.assertEqual(duplicate.source, ["meter"])
+        self.assertIsNot(duplicate.source, original.source)
+
+    def testASubclassKeepsItsOwnDeepcopy(self):
+        class CountingPoint(Point):
+            copies = 0
+
+            def __deepcopy__(self, memo):
+                CountingPoint.copies += 1
+                return self.copy()
+
+        class SubCountingPoint(CountingPoint):
+            pass
+
+        copy.deepcopy(CountingPoint(dict(NAMESPACE), "m", TIME, {}, {"v": 1.0}))
+        copy.deepcopy(SubCountingPoint(dict(NAMESPACE), "m", TIME, {}, {"v": 1.0}))
+        self.assertEqual(CountingPoint.copies, 2)
+
+    def testDeepcopyOfAPointWithAnAttributeOfItsOwn(self):
+        original = makePoint()
+        original.sources = ["meter"]
+        duplicate = copy.deepcopy(original)
+        self.assertEqual(duplicate.sources, ["meter"])
+        self.assertIsNot(duplicate.sources, original.sources)
+        self.assertEqual(duplicate, original)
+
+    def testDeepcopyOfAPointInANamespaceOfAnotherClass(self):
+        class OtherNamespace(Namespace):
+            # No copy() of its own: Namespace.copy() raises NotImplementedError
+            def __init__(self, name):
+                self.name = name
+
+        original = Point(OtherNamespace("n"), "m", TIME, {"id": "a"}, {"v": 1.0})
+        duplicate = copy.deepcopy(original)
+        self.assertIs(type(duplicate.namespace), OtherNamespace)
+        self.assertEqual(duplicate.namespace.name, "n")
+        self.assertIsNot(duplicate.namespace, original.namespace)
+
+    def testASetSubclassSetsEveryPairWithItsOwnSetitem(self):
+        class LowerTagSet(TagSet):
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value.lower() if isinstance(value, str) else value)
+
+        tags = LowerTagSet({"a": "X"})
+        tags.update({"b": "Y"}, c="Z")
+        self.assertEqual(dict(tags), {"a": "x", "b": "y", "c": "z"})
+        duplicate = tags.copy()
+        self.assertIs(type(duplicate), LowerTagSet)
+        self.assertEqual(dict(duplicate), {"a": "x", "b": "y", "c": "z"})
+        with self.assertRaises(TypeError):
+            LowerTagSet({"a": 3})
+
+    def testThePlainPointTakesTheShortcut(self):
+        # This package's own deep copy shares the immutable datetime, where
+        # copy.deepcopy's default makes a new one: proof that the plain point is
+        # copied without walking its values, and the other ones are not
+        plain = makePoint()
+        self.assertIs(copy.deepcopy(plain).time, plain.time)
+        withAttribute = makePoint()
+        withAttribute.sources = []
+        self.assertIsNot(copy.deepcopy(withAttribute).time, withAttribute.time)
 
 
 class TestLineProtocol(unittest.TestCase):
