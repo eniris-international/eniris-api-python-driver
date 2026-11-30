@@ -38,19 +38,24 @@ class PointBuffer:
     """A buffer containing points sharing a single namespace, allowing points to be
     appended and converted to Telemessages. The buffer keeps track of the total number
     of bytes of its contents when represented  in line protocol (including newline
-    characters). Each PointBuffer also stores its creation datetime.
+    characters). Each PointBuffer also stores its creation datetime, and its creation
+    time on the monotonic clock (creationMonotonicS). The writers measure the age of a
+    buffer on the monotonic clock, so that a step of the wall clock (an NTP correction,
+    a manual change) neither holds its points back nor releases them early.
 
     This class is not internally thread-safe.
     """
 
     namespace: Namespace
     creationDt: datetime
+    creationMonotonicS: float
     pointMap: "dict[PointKey, dict[str, Union[bool,float,int,str]]]"
     nrBytes: int
 
     def __init__(self, namespace: Namespace):
         self.namespace = namespace
         self.creationDt = datetime.now(timezone.utc)
+        self.creationMonotonicS = time.monotonic()
         self.pointMap = {}
         self.nrBytes = 0
 
@@ -246,7 +251,8 @@ class BufferedPointToTelemessageWriter(PointToTelemessageWriter):
 
     Args:
       lingerTimeS (float or None, optional): Maximum time a point can be hold in a buffer\
-        before being written. When set to None, the buffer is never flushed. Defaults to 1 s
+        before being written, measured on the monotonic clock. When set to None, the\
+        buffer is never flushed. Defaults to 1 s
       maximumBatchSizeBytes (int, optional): Maximum size in bytes for each PointBuffer\
         batch. Defaults to 10 MB
       maximumBufferSizeBytes (int, optional): Maximum size in bytes for the entire\
@@ -356,7 +362,7 @@ class BufferedPointToTelemessageWriterDaemon(Thread):
 
     Args:
       lingerTimeS (float, optional): Maximum time a point can be hold in a buffer\
-        before being written. Defaults to 1 s
+        before being written, measured on the monotonic clock. Defaults to 1 s
     """
 
     # pylint: disable=protected-access
@@ -386,13 +392,13 @@ class BufferedPointToTelemessageWriterDaemon(Thread):
                 if self.pointBufferDict._isStopping:
                     logging.debug("Stopped BufferedPointToTelemessageWriterDaemon")
                     return
-                curDt = datetime.now(timezone.utc)
-                # Empty the buffers with old content
-                thresholdDt = curDt - timedelta(seconds=self.lingerTimeS)
+                # Empty the buffers with old content. Their age is measured on the
+                # monotonic clock (see PointBuffer)
+                thresholdS = time.monotonic() - self.lingerTimeS
                 newNamespace2buffer = {}
                 for key in self.pointBufferDict._namespace2buffer:
                     buffer = self.pointBufferDict._namespace2buffer[key]
-                    if buffer.creationDt < thresholdDt:
+                    if buffer.creationMonotonicS <= thresholdS:
                         try:
                             self.output.writeTelemessage(buffer.toTelemessage())
                         except Exception:  # pylint: disable=broad-exception-caught
@@ -405,13 +411,12 @@ class BufferedPointToTelemessageWriterDaemon(Thread):
                         newNamespace2buffer[key] = buffer
                 self.pointBufferDict._namespace2buffer = newNamespace2buffer
                 # Check which buffer needs to be emptied next and sleep for an appropriate amount of time
-                minCreationDt: "datetime|None" = None
+                minCreationS: "float|None" = None
                 for buffer in self.pointBufferDict._namespace2buffer.values():
-                    if minCreationDt is None or buffer.creationDt < minCreationDt:
-                        minCreationDt = buffer.creationDt
-                if minCreationDt is not None:
-                    nextWakeupDt = minCreationDt + timedelta(seconds=self.lingerTimeS)
-                    sleepTimeS = nextWakeupDt.timestamp() - time.time()
+                    if minCreationS is None or buffer.creationMonotonicS < minCreationS:
+                        minCreationS = buffer.creationMonotonicS
+                if minCreationS is not None:
+                    sleepTimeS = minCreationS + self.lingerTimeS - time.monotonic()
                     if sleepTimeS > 0:
                         self.pointBufferDict._stoppingCondition.wait(sleepTimeS)
 
@@ -432,7 +437,8 @@ class NaiveBufferedPointToTelemessageWriter(PointToTelemessageWriter):
     Args:
       output (TelemessageWriter): The output TelemessageWriter to write to
       lingerTimeS (float, optional): Minimum time a point should be hold in a buffer\
-        before being written. When set to zero, points are passed through immediately.
+        before being written, measured on the monotonic clock. When set to zero, points\
+        are passed through immediately.
         Defaults to 1 s
       maximumBatchSizeBytes (int, optional): Maximum size in bytes for each PointBuffer\
         batch. Defaults to 10 MB
@@ -487,12 +493,13 @@ class NaiveBufferedPointToTelemessageWriter(PointToTelemessageWriter):
         # Add points to the buffers. If they would become too large,
         # telemessages are created
         messages = self.pointBufferDict.writePoints(points)
-        # Empty the buffers with old content
-        thresholdDt = datetime.now(timezone.utc) - self.lingerTime
+        # Empty the buffers with old content, measured on the monotonic clock (see
+        # PointBuffer)
+        thresholdS = time.monotonic() - self.lingerTime.total_seconds()
         newNamespace2buffer = {}
         with self.pointBufferDict._lock:
             for key, buffer in self.pointBufferDict._namespace2buffer.items():
-                if buffer.creationDt < thresholdDt:
+                if buffer.creationMonotonicS <= thresholdS:
                     messages.append(buffer.toTelemessage())
                     self.pointBufferDict._nrBytes -= buffer.nrBytes
                 else:
