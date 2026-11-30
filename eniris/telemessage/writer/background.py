@@ -19,6 +19,12 @@ from eniris.telemessage import Telemessage
 from eniris.telemessage.writer.writer import TelemessageWriter
 
 
+# A log line about a dropped request prints at most this many bytes of its data
+LOGGED_DATA_MAX_BYTES = 2000
+# A log line about a merged request names at most this many telemessage subIds
+LOGGED_SUBIDS_MAX = 50
+
+
 @dataclass
 class TelemessageWrapper:
     telemessage: Telemessage
@@ -50,7 +56,14 @@ class TelemessageWrapper:
     # Note, we assume that no other threads are trying to modify the
     # scheduledDt when comparing elements
     def __lt__(self, other):
-        return self._scheduledDt < other._scheduledDt
+        if self._scheduledDt != other._scheduledDt:
+            return self._scheduledDt < other._scheduledDt
+        # Messages scheduled for the same moment (e.g. the messages of a merged
+        # request that is retried) keep the order in which they were written,
+        # so that they are merged in that order again.
+        if self.creationDt != other.creationDt:
+            return self.creationDt < other.creationDt
+        return self.subId < other.subId
 
     # Note, we assume that no other threads are trying to modify the
     # scheduledDt when comparing elements
@@ -70,6 +83,10 @@ class BackgroundTelemessageWriter(TelemessageWriter):
     If there is a snapshotFolder and the writer is closed or destroyed, then
     all pending messages will be snapshotted at closure. If there isn't, all
     messages will be written immediately, and dropped at a failure.
+
+    Messages that are waiting while a request is in flight are sent together:
+    the worker joins the data of the waiting messages for the same destination
+    into one request (see maxMergedBytes). It never waits for more messages.
 
     Args:
         snapshotFolder (str, optional): Folder where snapshots will be stored.\
@@ -101,6 +118,17 @@ class BackgroundTelemessageWriter(TelemessageWriter):
             a retry attempt must be made. Defaults to {429, 500, 503}
         maxHeapSize (int, optional): Maximum amount of items that may be on the heap.
         threadNameSuffix (str, optional): A suffix to add to the thread name.
+        maxMergedBytes (int|None, optional): When the worker takes the next\
+            message, it also takes every other message that is due and has the\
+            same parameters and headers, joins their data with newlines and\
+            sends them in one request of at most this many bytes. A message\
+            that is alone goes out at once: nothing waits for more messages.\
+            Messages with a Content-Encoding header (e.g. gzip) are never\
+            merged, and a single message larger than this is sent alone.\
+            Retries and drops still act per original message. The endpoint\
+            must accept newline-separated lines (line protocol), as InfluxDB\
+            and the Eniris ingress do. None or 0 disables merging. Defaults to\
+            4 MiB.
     """
 
     def __init__(
@@ -119,6 +147,7 @@ class BackgroundTelemessageWriter(TelemessageWriter):
         retryStatusCodes: "Optional[set[int|HTTPStatus]]" = None,
         maxHeapSize: Optional[int] = None,
         threadNameSuffix: str = "",
+        maxMergedBytes: Optional[int] = 4 * 1024 * 1024,
         **kwargs
     ):
         self.daemon = BackgroundTelemessageWriterDaemon(
@@ -136,6 +165,7 @@ class BackgroundTelemessageWriter(TelemessageWriter):
                 retryStatusCodes,
                 maxHeapSize,
                 threadNameSuffix,
+                maxMergedBytes,
                 **kwargs
             )
         self.daemon.start()
@@ -157,6 +187,7 @@ class BackgroundTelemessageWriter(TelemessageWriter):
             
             
 class BackgroundTelemessageWriterDaemon(Thread):
+    """The worker thread of a BackgroundTelemessageWriter, see that class for the arguments."""
     
     def __init__(
         self,
@@ -174,6 +205,7 @@ class BackgroundTelemessageWriterDaemon(Thread):
         retryStatusCodes: "Optional[set[int|HTTPStatus]]" = None,
         maxHeapSize: Optional[int] = None,
         threadNameSuffix: str = "",
+        maxMergedBytes: Optional[int] = 4 * 1024 * 1024,
         **kwargs
     ):
         if threadNameSuffix != "":
@@ -199,6 +231,10 @@ class BackgroundTelemessageWriterDaemon(Thread):
         self._stop_signal = Event()
         self._has_new_messages_or_stop = Event()        # At a stop, both self._stop and self._has_new_messages_or_stop are set!
         self._max_heap_size = maxHeapSize
+        # None disables merging waiting messages into one request
+        self._max_merged_bytes: "int|None" = (
+            maxMergedBytes if maxMergedBytes is not None and maxMergedBytes > 0 else None
+        )
         
         self._snapshot_folder = snapshotFolder                
         self._min_snapshot_age_s = minimumSnaphotAgeS
@@ -284,21 +320,21 @@ class BackgroundTelemessageWriterDaemon(Thread):
          
     def run(self):
         while True:
-            # Get the next message
-            tmw = self.__get_next()
-            # tmw will be None if everything has been send and there is a "stop" signal.
+            # Get the next message, together with the waiting messages that can go in the same request
+            batch = self.__get_next()
+            # batch will be None if everything has been send and there is a "stop" signal.
             # So write the pending messages to disk and end the worker
-            if tmw is None:
+            if batch is None:
                 self.__take_snapshot()
                 return
             # Try sending it to the database
-            failure_reason, failed_tmw, earliestNextScheduleDt = self.__send(tmw)
+            failure_reason, failed_tmws, earliestNextScheduleDt = self.__send(batch)
             # Reschedule failed sends to a later moment
             if earliestNextScheduleDt is not None:
                 self._earliestNextScheduleDt = earliestNextScheduleDt
                 self.__rescheduleAll()
-            if failed_tmw is not None:
-                self.__reschedule(str(failure_reason), failed_tmw)
+            if failed_tmws is not None:
+                self.__reschedule(str(failure_reason), failed_tmws)
             # Make sure the heap doesn't become too big
             self.__lazy_limit_heap_size()
             # Create snapshots if required
@@ -311,13 +347,18 @@ class BackgroundTelemessageWriterDaemon(Thread):
                     self._no_messages_left.set()
             
             
-    def __send(self, tmw:TelemessageWrapper) -> "tuple[str, TelemessageWrapper, datetime]|tuple[None, None, None]":
+    def __send(self, batch:"list[TelemessageWrapper]") -> "tuple[str, list[TelemessageWrapper], datetime]|tuple[None, None, None]":
         """
-        Send the Telemessage to the database.
-        If the sending fails, then the reason and the telemessage wrapper is returned.
-        Otherwise None, None is returned.
+        Send the Telemessages of a batch to the database in one request. All messages of a batch have the same
+        parameters and headers (see __take_mergeable), so the request uses those of the first one.
+        If the sending fails and may be tried again, then the reason, the telemessage wrappers of the batch and
+        the earliest next schedule time are returned. Otherwise None, None, None is returned.
         """
+        telemessage = batch[0].telemessage
+        data = telemessage.data
         try:
+            if len(batch) > 1:
+                data = self.__merged_data(batch)
             headers: "dict[str, str]" = (
                 {"Authorization": self.authorizationHeaderFunction()}
                 if self.authorizationHeaderFunction is not None
@@ -325,9 +366,9 @@ class BackgroundTelemessageWriterDaemon(Thread):
             )
             resp = self.session.post(
                 self.url,
-                params={**self.params, **tmw.telemessage.parameters},
-                data=tmw.telemessage.data,
-                headers={**headers, **tmw.telemessage.headers},
+                params={**self.params, **telemessage.parameters},
+                data=data,
+                headers={**headers, **telemessage.headers},
                 timeout=self.timeoutS,
             )
             if 200 <= resp.status_code < 300:
@@ -336,28 +377,69 @@ class BackgroundTelemessageWriterDaemon(Thread):
                 return (
                     f"response with status code {resp.status_code} "
                     + f"({HTTPStatus(resp.status_code).phrase}): {resp.text}",
-                    tmw,
+                    batch,
                     self.__getEarliestNextScheduleDt(resp=resp),
                 )
             else:
+                # All messages of the request are dropped. InfluxDB 1.x stores the valid lines of a request and
+                # answers 400 "partial write" for the bad ones, so sending the messages merged loses no more lines
+                # than sending them one by one.
                 logging.error(
                     " ".join(
                         [
-                            f"Dropping telemessage {tmw.subId} due to",
+                            f"Dropping {self.__describe(batch)} due to",
                             f"response with status code {resp.status_code}",
                             f"({HTTPStatus(resp.status_code).phrase}): {resp.text}.",
-                            f"Request telemessage data: {tmw.telemessage.data}",
+                            f"Request telemessage data: {self.__cut_short(data)}",
                         ]
                     )
                 )
                 return None, None, None
         except requests.Timeout:
-            return ("timeout", tmw, self.__getEarliestNextScheduleDt())
+            return ("timeout", batch, self.__getEarliestNextScheduleDt())
         except requests.ConnectionError:
-            return ("connection error", tmw, self.__getEarliestNextScheduleDt())
+            return ("connection error", batch, self.__getEarliestNextScheduleDt())
         except Exception:  # pylint: disable=broad-exception-caught
-            logging.exception(f"Dropping telemessage {tmw.subId} due to unexpected exception")
+            logging.exception(f"Dropping {self.__describe(batch)} due to unexpected exception")
             return None, None, None
+
+
+    @staticmethod
+    def __merged_data(batch:"list[TelemessageWrapper]") -> bytes:
+        """
+        Join the data of the telemessages of a batch with newlines. No newline is added after data that already
+        ends with one, and empty data adds nothing. __take_mergeable counts the bytes the same way.
+        """
+        parts: "list[bytes]" = []
+        needs_separator = False
+        for tmw in batch:
+            data = tmw.telemessage.data
+            if len(data) == 0:
+                continue
+            if needs_separator:
+                parts.append(b"\n")
+            parts.append(data)
+            needs_separator = not data.endswith(b"\n")
+        return b"".join(parts)
+
+
+    @staticmethod
+    def __describe(tmws:"list[TelemessageWrapper]") -> str:
+        """Name the telemessages of a batch by their subIds, for a log line."""
+        if len(tmws) == 1:
+            return f"telemessage {tmws[0].subId}"
+        subIds = ", ".join(str(tmw.subId) for tmw in tmws[:LOGGED_SUBIDS_MAX])
+        if len(tmws) > LOGGED_SUBIDS_MAX:
+            subIds += f", ... ({len(tmws) - LOGGED_SUBIDS_MAX} more)"
+        return f"{len(tmws)} telemessages ({subIds})"
+
+
+    @staticmethod
+    def __cut_short(data) -> str:
+        """Show the data of a request in a log line: only its first bytes when it is long."""
+        if len(data) <= LOGGED_DATA_MAX_BYTES:
+            return f"{data}"
+        return f"{data[:LOGGED_DATA_MAX_BYTES]} ... ({len(data) - LOGGED_DATA_MAX_BYTES} more bytes left out)"
         
         
     def __getEarliestNextScheduleDt(self, resp: Optional["requests.Response"] = None) -> datetime:
@@ -383,15 +465,16 @@ class BackgroundTelemessageWriterDaemon(Thread):
         return datetime.now(timezone.utc) + timedelta(seconds=retryAfterFloat)
             
             
-    def __get_next(self) -> "TelemessageWrapper|None":
+    def __get_next(self) -> "list[TelemessageWrapper]|None":
         """
-        Get the next TelemessageWrapper to send to the database.
+        Get the next TelemessageWrapper to send to the database, together with the waiting ones that can be sent in
+        the same request (see __take_mergeable).
         This function blocks until a) a new message arrives or b) the schedule time of the first pending message happens.
         We assume that new messages are scheduled to be sent immediately (should be the case!), so they'll always bubble
         to the top of the heap immediately.
         
-        This function returns the next TelemessageWrapper to be sent, except when a stop signal is received. In that case 
-        it returns None.
+        This function returns the batch of TelemessageWrappers to be sent next, except when a stop signal is received.
+        In that case it returns None.
         """
         if len(self._pending_messages) == 0:
             # If there are no more messages pending, then wait until new messages arrive
@@ -419,11 +502,13 @@ class BackgroundTelemessageWriterDaemon(Thread):
             if self._stop_signal.is_set():
                 if self._snapshot_folder is None:
                     # In case of a stop event when there is no snapshot folder, try writing each pending message exactly once.
+                    # The schedule is ignored here, so every pending message that can be merged goes in the same request.
                     if len(self._pending_messages) == 0:
                         return None
-                    tmw = heappop(self._pending_messages)
-                    tmw._retryNr = self.maximumRetries      # This forces that there will only be one try, no reschedule.
-                    return tmw
+                    batch = self.__take_mergeable(heappop(self._pending_messages), onlyDue=False)
+                    for tmw in batch:
+                        tmw._retryNr = self.maximumRetries      # This forces that there will only be one try, no reschedule.
+                    return batch
                 else:
                     # Else returning None signals to snapshot all pending messages
                     return None
@@ -435,11 +520,70 @@ class BackgroundTelemessageWriterDaemon(Thread):
                 else:
                     # if not self._stop.is_set(), then there should always be pending messages - but better safe than sorry so check!
                     # Get the message that is scheduled to be send first
-                    return heappop(self._pending_messages)
+                    return self.__take_mergeable(heappop(self._pending_messages), onlyDue=True)
             else:
                 # There are no pending messages, so wait until new messages arrive
                 wait_timeout_s = None
     
+    
+    @staticmethod
+    def __is_mergeable(telemessage:Telemessage) -> bool:
+        """Whether the data of a telemessage may be joined with that of others: compressed bodies cannot be."""
+        if not isinstance(telemessage.data, (bytes, bytearray)) or not isinstance(telemessage.headers, dict):
+            return False
+        return not any(str(key).lower() == "content-encoding" for key in telemessage.headers)
+
+
+    def __take_mergeable(self, first:TelemessageWrapper, onlyDue:bool) -> "list[TelemessageWrapper]":
+        """
+        Return a batch for one request: the given TelemessageWrapper (already taken from the heap), followed by the
+        waiting ones that can be sent with it, taken from the heap in the order they are scheduled. A waiting message
+        joins when it has the same parameters and the same headers as the first one, it is due (unless onlyDue is False)
+        and the joined data stay within maxMergedBytes. Messages with a Content-Encoding header never join.
+        Nothing waits for more messages: when no other message is waiting, the batch is just the given one.
+
+        Waiting messages for other parameters (another destination) are skipped and stay on the heap. The scan stops
+        at the first waiting message with the same parameters that cannot join (other headers, or too big), so that the
+        messages to one destination are never sent out of order.
+        """
+        batch = [first]
+        maxBytes = self._max_merged_bytes
+        telemessage = first.telemessage
+        if maxBytes is None or not self.__is_mergeable(telemessage):
+            return batch
+        nrBytes = len(telemessage.data)
+        if nrBytes >= maxBytes:
+            return batch
+        # Count the bytes as __merged_data joins them
+        needs_separator = nrBytes > 0 and not telemessage.data.endswith(b"\n")
+        now = datetime.now(timezone.utc)
+        skipped: "list[TelemessageWrapper]" = []
+        while len(self._pending_messages) > 0:
+            candidate = self._pending_messages[0]
+            if onlyDue and candidate._scheduledDt > now:
+                # The heap gives the messages in the order they are scheduled: no later one is due either
+                break
+            candidateMessage = candidate.telemessage
+            if candidateMessage.parameters != telemessage.parameters:
+                skipped.append(heappop(self._pending_messages))
+                continue
+            if (
+                candidateMessage.headers != telemessage.headers
+                or not isinstance(candidateMessage.data, (bytes, bytearray))
+            ):
+                break
+            data = candidateMessage.data
+            addedBytes = len(data) + (1 if needs_separator and len(data) > 0 else 0)
+            if nrBytes + addedBytes > maxBytes:
+                break
+            batch.append(heappop(self._pending_messages))
+            nrBytes += addedBytes
+            if len(data) > 0:
+                needs_separator = not data.endswith(b"\n")
+        for tmw in skipped:
+            heappush(self._pending_messages, tmw)
+        return batch
+
     
     def __rescheduleAll(self):
         """Make sure no pending messages are scheduled to be send before the earliest next schedule time."""
@@ -447,27 +591,43 @@ class BackgroundTelemessageWriterDaemon(Thread):
             tmw._scheduledDt = max(tmw._scheduledDt, self._earliestNextScheduleDt)
     
     
-    def __reschedule(self, reason:str, tmw:TelemessageWrapper):
-        """Reschedule sending the telemessage to a later moment - if possible - otherwise it is dropped. """
-        if tmw._retryNr + 1 <= self.maximumRetries:
-            logging.warning(f"Retrying request for tmw {tmw.subId} after {reason}")
-            tmw._scheduledDt = max(
-                datetime.now(timezone.utc) + timedelta(
-                    seconds=min(
-                        self.initialRetryDelayS * 2**tmw._retryNr,
-                        self.maximumRetryDelayS,
-                    )
-                ),
-                self._earliestNextScheduleDt,
-            )
-            tmw._retryNr += 1
-            heappush(self._pending_messages, tmw)
-        else:
+    def __reschedule(self, reason:str, tmws:"list[TelemessageWrapper]"):
+        """
+        Reschedule sending each telemessage of a failed request to a later moment - if possible - otherwise it is
+        dropped. Each telemessage keeps its own number of retries; the next try may merge them again.
+        One log line is written for the retried ones and one for the dropped ones.
+        """
+        retried: "list[TelemessageWrapper]" = []
+        dropped: "list[TelemessageWrapper]" = []
+        # One moment for all, so that the messages with the same number of retries are due together again
+        now = datetime.now(timezone.utc)
+        for tmw in tmws:
+            if tmw._retryNr + 1 <= self.maximumRetries:
+                tmw._scheduledDt = max(
+                    now + timedelta(
+                        seconds=min(
+                            self.initialRetryDelayS * 2**tmw._retryNr,
+                            self.maximumRetryDelayS,
+                        )
+                    ),
+                    self._earliestNextScheduleDt,
+                )
+                tmw._retryNr += 1
+                heappush(self._pending_messages, tmw)
+                retried.append(tmw)
+            else:
+                dropped.append(tmw)
+        if len(retried) == 1:
+            logging.warning(f"Retrying request for tmw {retried[0].subId} after {reason}")
+        elif len(retried) > 1:
+            logging.warning(f"Retrying request for {self.__describe(retried)} after {reason}")
+        if len(dropped) > 0:
             logging.error(
                 " ".join(
                     [
                         "Maximum number of retries exceeded,",
-                        f"dropping telemessage due to {reason}",
+                        "dropping telemessage" if len(dropped) == 1 else f"dropping {self.__describe(dropped)}",
+                        f"due to {reason}",
                     ]
                 )
             )
