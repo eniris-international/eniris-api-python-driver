@@ -9,6 +9,24 @@ from typing import Mapping, Union
 from eniris.point.namespace import Namespace
 
 
+def _escapeName(name: str) -> str:
+    """Escape a tag key, a tag value or a field key for the line protocol: a backslash,
+    a comma, an equals sign and a space get a backslash in front.
+
+    Most names contain none of these, so they are looked for first: four substring
+    searches cost less than four str.replace calls that would each copy the name.
+    """
+    if "\\" in name or "," in name or "=" in name or " " in name:
+        # Not strictly required, but best to do to avoid nonsense when a name ends with
+        # a backslash. See:
+        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
+        name = name.replace("\\", "\\\\")
+        # See:
+        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
+        return name.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
+    return name
+
+
 class _ValidatedDict(UserDict):
     """The common base of TagSet and FieldSet: a UserDict that validates every
     key-value pair once, when it is set. Reading, iterating and copying work on the
@@ -51,8 +69,6 @@ class _ValidatedDict(UserDict):
         if len(args) > 1:
             raise TypeError(f"update expected at most 1 positional argument, got {len(args)}")
         other = args[0] if args else ()
-        validateKey = self.validateKey
-        validateValue = self.validateValue
         data = self.data
         if type(other) is dict:
             pairs = other.items()
@@ -62,11 +78,18 @@ class _ValidatedDict(UserDict):
             pairs = ((key, other[key]) for key in other.keys())
         else:
             pairs = other
+        self._storeValidated(pairs, data)
+        self._storeValidated(kwds.items(), data)
+
+    def _storeValidated(self, pairs, data):
+        """Validate each key-value pair of an iterable and store it in data, in order.
+        A pair that fails the validation raises; the pairs before it are stored.
+
+        TagSet and FieldSet override this with a cheaper check for the common types.
+        """
+        validateKey = self.validateKey
+        validateValue = self.validateValue
         for key, value in pairs:
-            validateKey(key)
-            validateValue(value)
-            data[key] = value
-        for key, value in kwds.items():
             validateKey(key)
             validateValue(value)
             data[key] = value
@@ -150,6 +173,23 @@ class TagSet(_ValidatedDict):
         if "\n" in value:
             raise ValueError("Newline characters are not allowed in tag values")
 
+    def _storeValidated(self, pairs, data):
+        """Validate each key-value pair of an iterable and store it in data, in order.
+
+        validateKey and validateValue are only called for a pair that is not a plain
+        valid one (a non-empty str key without a leading underscore or a newline, and a
+        non-empty str value without a newline). They then raise the same error as
+        always, and they still decide for a subclass of str.
+        """
+        validateKey = self.validateKey
+        validateValue = self.validateValue
+        for key, value in pairs:
+            if type(key) is not str or not key or key[0] == "_" or "\n" in key:
+                validateKey(key)
+            if type(value) is not str or not value or "\n" in value:
+                validateValue(value)
+            data[key] = value
+
     @staticmethod
     def escapeKey(key: str):
         """Convert a tag key into its line-protocol representation, escaping
@@ -163,13 +203,7 @@ class TagSet(_ValidatedDict):
         Returns:
             str: The line-protocol representation of the tag key
         """
-        # Not strictly required, but best to do to avoid nonsense when a tag key
-        # ends with a backslash. See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
-        key = key.replace("\\", "\\\\")
-        # See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
-        return key.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
+        return _escapeName(key)
 
     @staticmethod
     def escapeValue(value: str):
@@ -183,13 +217,7 @@ class TagSet(_ValidatedDict):
         Returns:
             str: The line-protocol representation of the tag value
         """
-        # Not strictly required, but best to do to avoid nonsense when a tag value ends
-        # with a backslash. See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
-        value = value.replace("\\", "\\\\")
-        # See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
-        return value.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
+        return _escapeName(value)
 
     def toLineProtocol(self):
         """Convert a tag set into its line-protocol representation
@@ -199,7 +227,7 @@ class TagSet(_ValidatedDict):
         Returns:
             str: The line-protocol representation of the tag set
         """
-        lst = [f"{TagSet.escapeKey(k)}={TagSet.escapeValue(v)}" for k, v in self.data.items()]
+        lst = [f"{_escapeName(k)}={_escapeName(v)}" for k, v in self.data.items()]
         lst.sort()
         return ",".join(lst)
 
@@ -267,6 +295,33 @@ class FieldSet(_ValidatedDict):
                 f"Field value {str(value)} is of the type {str(type(value))}"
             )
 
+    def _storeValidated(self, pairs, data):
+        """Validate each key-value pair of an iterable and store it in data, in order.
+
+        validateKey and validateValue are only called for a pair that is not a plain
+        valid one (a non-empty str key without a leading underscore or a newline; a
+        finite float, an int, a bool, or a str without a newline). They then raise the
+        same error as always, and they still decide for subclasses of these types.
+        """
+        validateKey = self.validateKey
+        validateValue = self.validateValue
+        for key, value in pairs:
+            if type(key) is not str or not key or key[0] == "_" or "\n" in key:
+                validateKey(key)
+            valueType = type(value)
+            if valueType is float:
+                # value - value is 0.0 for a finite float, and NaN for NaN and the
+                # infinities
+                if value - value != 0.0:
+                    validateValue(value)
+            elif (
+                valueType is not int
+                and valueType is not bool
+                and (valueType is not str or "\n" in value)
+            ):
+                validateValue(value)
+            data[key] = value
+
     @staticmethod
     def escapeKey(key: str):
         """Convert a field key into its line-protocol representation, escaping any
@@ -279,13 +334,7 @@ class FieldSet(_ValidatedDict):
         Returns:
             str: The line-protocol representation of the field key
         """
-        # Not strictly required, but best to do to avoid nonsense when a field key
-        # ends with a backslash. See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
-        key = key.replace("\\", "\\\\")
-        # See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
-        return key.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
+        return _escapeName(key)
 
     @staticmethod
     def escapeValue(value: "bool|int|float|str"):
@@ -299,6 +348,21 @@ class FieldSet(_ValidatedDict):
         Returns:
             str: The line-protocol representation of the field value
         """
+        # The exact types first: one type() call each instead of up to four isinstance
+        # calls. Subclasses (and invalid values) go through the isinstance checks below
+        valueType = type(value)
+        if valueType is float:
+            return str(value)
+        if valueType is int:
+            return f"{value}i"
+        if valueType is bool:
+            return "T" if value else "F"
+        if valueType is str:
+            if "\\" in value or '"' in value:
+                # See:
+                # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
+                value = value.replace("\\", "\\\\").replace('"', '\\"')
+            return '"' + value + '"'
         if isinstance(value, bool):
             return "T" if value else "F"
         if isinstance(value, int):
@@ -319,7 +383,8 @@ class FieldSet(_ValidatedDict):
         Returns:
             str: The line-protocol representation of the field set
         """
-        lst = [f"{FieldSet.escapeKey(k)}={FieldSet.escapeValue(v)}" for k, v in self.data.items()]
+        escapeValue = FieldSet.escapeValue
+        lst = [f"{_escapeName(k)}={escapeValue(v)}" for k, v in self.data.items()]
         return ",".join(lst)
 
 
@@ -448,6 +513,9 @@ class Point:
         Returns:
             str: The line-protocol representation of the measurement name
         """
+        # Most names need no escape: look for the characters before copying the name
+        if "\\" not in measurement and "," not in measurement and " " not in measurement:
+            return measurement
         # Not strictly required, but best to do to avoid nonsense when the measurement
         # name ends with a backslash. See:
         # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
