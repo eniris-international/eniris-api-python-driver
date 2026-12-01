@@ -1,6 +1,7 @@
 #!/usr/bin/python
 from dataclasses import dataclass
 from collections import UserDict
+from collections.abc import Mapping as _Mapping
 from datetime import datetime
 import math
 from typing import Mapping, Union
@@ -8,7 +9,92 @@ from typing import Mapping, Union
 from eniris.point.namespace import Namespace
 
 
-class TagSet(UserDict):
+class _ValidatedDict(UserDict):
+    """The common base of TagSet and FieldSet: a UserDict that validates every
+    key-value pair once, when it is set. Reading, iterating and copying work on the
+    validated dictionary itself (self.data), without validating again.
+
+    Subclasses define the validation in the static methods validateKey and
+    validateValue.
+    """
+
+    @staticmethod
+    def validateKey(key):
+        """Check wether the argument is a valid key. Overridden by the subclasses."""
+        raise NotImplementedError("This method should be overridden in child classes")
+
+    @staticmethod
+    def validateValue(value):
+        """Check wether the argument is a valid value. Overridden by the subclasses."""
+        raise NotImplementedError("This method should be overridden in child classes")
+
+    def __setitem__(self, key, value):
+        """Set a key-value pair, after validating both
+
+        Args:
+            key: A valid key
+            value: A valid value
+        """
+        self.validateKey(key)
+        self.validateValue(value)
+        self.data[key] = value
+
+    def update(self, *args, **kwds):
+        """Set the key-value pairs of a mapping, an iterable of pairs and/or keyword
+        arguments, like dict.update, validating every pair. A pair that fails the
+        validation raises; the pairs before it are set, as with MutableMapping.update.
+
+        This is what MutableMapping.update does, with the validation inlined: it is
+        called by the constructor for every pair, so it avoids three method calls per
+        pair.
+        """
+        if len(args) > 1:
+            raise TypeError(f"update expected at most 1 positional argument, got {len(args)}")
+        other = args[0] if args else ()
+        validateKey = self.validateKey
+        validateValue = self.validateValue
+        data = self.data
+        if type(other) is dict:
+            pairs = other.items()
+        elif isinstance(other, _Mapping):
+            pairs = ((key, other[key]) for key in other)
+        elif hasattr(other, "keys"):
+            pairs = ((key, other[key]) for key in other.keys())
+        else:
+            pairs = other
+        for key, value in pairs:
+            validateKey(key)
+            validateValue(value)
+            data[key] = value
+        for key, value in kwds.items():
+            validateKey(key)
+            validateValue(value)
+            data[key] = value
+
+    def keys(self):
+        """The keys, as a view of the underlying dictionary"""
+        return self.data.keys()
+
+    def items(self):
+        """The key-value pairs, as a view of the underlying dictionary"""
+        return self.data.items()
+
+    def values(self):
+        """The values, as a view of the underlying dictionary"""
+        return self.data.values()
+
+    def copy(self):
+        """Return a copy, of the same class. The pairs are validated already, so they
+        are copied as they are: UserDict.copy would validate every pair again."""
+        new = self.__class__.__new__(self.__class__)
+        new.__dict__.update(self.__dict__)
+        new.__dict__["data"] = self.data.copy()
+        return new
+
+    __copy__ = copy
+
+
+class TagSet(_ValidatedDict):
     """A set of measured values.
     Since a TagSet is created automatically when passing a dictionary as the 'tags'
     argument of the Point constructor, one usually does not have to instantiate
@@ -17,17 +103,6 @@ class TagSet(UserDict):
     This corresponds to an InfluxDB tag set, see also:
     https://docs.influxdata.com/influxdb/v2.6/reference/key-concepts/data-elements/
     """
-
-    def __setitem__(self, key: str, value: str):
-        """Set a tag set key-value pair
-
-        Args:
-            key (str): A valid tag key
-            value (str): A valid tag value
-        """
-        TagSet.validateKey(key)
-        TagSet.validateValue(value)
-        super().__setitem__(key, value)
 
     @staticmethod
     def validateKey(key: str):
@@ -124,12 +199,12 @@ class TagSet(UserDict):
         Returns:
             str: The line-protocol representation of the tag set
         """
-        lst = [f"{TagSet.escapeKey(k)}={TagSet.escapeValue(self[k])}" for k in self]
+        lst = [f"{TagSet.escapeKey(k)}={TagSet.escapeValue(v)}" for k, v in self.data.items()]
         lst.sort()
         return ",".join(lst)
 
 
-class FieldSet(UserDict):
+class FieldSet(_ValidatedDict):
     """A set of measured values.
     Since a FieldSet is created automatically when passing a dictionary as the 'fields'
     argument of the Point constructor, one usually does not have to instantiate this
@@ -138,17 +213,6 @@ class FieldSet(UserDict):
     This corresponds to an InfluxDB field set, see also:
     https://docs.influxdata.com/influxdb/v2.6/reference/key-concepts/data-elements/
     """
-
-    def __setitem__(self, key: str, value: "bool|int|float|str"):
-        """Set a field set key-value pair
-
-        Args:
-            key (str): A valid tag key
-            value (str): A valid tag value
-        """
-        FieldSet.validateKey(key)
-        FieldSet.validateValue(value)
-        super().__setitem__(key, value)
 
     @staticmethod
     def validateKey(key: str):
@@ -255,7 +319,7 @@ class FieldSet(UserDict):
         Returns:
             str: The line-protocol representation of the field set
         """
-        lst = [f"{FieldSet.escapeKey(k)}={FieldSet.escapeValue(self[k])}" for k in self]
+        lst = [f"{FieldSet.escapeKey(k)}={FieldSet.escapeValue(v)}" for k, v in self.data.items()]
         return ",".join(lst)
 
 
@@ -533,3 +597,15 @@ class Point:
             tags=self._tags.copy(),
             fields=self._fields.copy(),
         )
+
+    def __deepcopy__(self, memo):
+        """Return a deep copy of the Point object, for copy.deepcopy
+
+        Everything a point holds besides its namespace, tag set and field set is
+        immutable: a str measurement, str tags, bool, int, float or str fields and a
+        datetime. So a copy of those three is a deep copy, without copy.deepcopy
+        walking every value.
+        """
+        result = self.copy()
+        memo[id(self)] = result
+        return result
