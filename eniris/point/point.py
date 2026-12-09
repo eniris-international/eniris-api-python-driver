@@ -1,6 +1,7 @@
 #!/usr/bin/python
 from dataclasses import dataclass
 from collections import UserDict
+from collections.abc import Mapping as _Mapping
 from datetime import datetime
 import math
 from typing import Mapping, Union
@@ -8,7 +9,115 @@ from typing import Mapping, Union
 from eniris.point.namespace import Namespace
 
 
-class TagSet(UserDict):
+def _escapeName(name: str) -> str:
+    """Escape a tag key, a tag value or a field key for the line protocol: a backslash,
+    a comma, an equals sign and a space get a backslash in front.
+
+    Most names contain none of these, so they are looked for first: four substring
+    searches cost less than four str.replace calls that would each copy the name.
+    """
+    if "\\" in name or "," in name or "=" in name or " " in name:
+        # Not strictly required, but best to do to avoid nonsense when a name ends with
+        # a backslash. See:
+        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
+        name = name.replace("\\", "\\\\")
+        # See:
+        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
+        return name.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
+    return name
+
+
+class _ValidatedDict(UserDict):
+    """The common base of TagSet and FieldSet: a UserDict that validates every
+    key-value pair once, when it is set. Reading, iterating and copying work on the
+    validated dictionary itself (self.data), without validating again.
+
+    Subclasses define the validation in the static methods validateKey and
+    validateValue.
+    """
+
+    @staticmethod
+    def validateKey(key):
+        """Check wether the argument is a valid key. Overridden by the subclasses."""
+        raise NotImplementedError("This method should be overridden in child classes")
+
+    @staticmethod
+    def validateValue(value):
+        """Check wether the argument is a valid value. Overridden by the subclasses."""
+        raise NotImplementedError("This method should be overridden in child classes")
+
+    def __setitem__(self, key, value):
+        """Set a key-value pair, after validating both
+
+        Args:
+            key: A valid key
+            value: A valid value
+        """
+        self.validateKey(key)
+        self.validateValue(value)
+        self.data[key] = value
+
+    def update(self, *args, **kwds):
+        """Set the key-value pairs of a mapping, an iterable of pairs and/or keyword
+        arguments, like dict.update, validating every pair. A pair that fails the
+        validation raises; the pairs before it are set, as with MutableMapping.update.
+
+        This is what MutableMapping.update does, with the validation inlined: it is
+        called by the constructor for every pair, so it avoids three method calls per
+        pair.
+        """
+        if len(args) > 1:
+            raise TypeError(f"update expected at most 1 positional argument, got {len(args)}")
+        other = args[0] if args else ()
+        data = self.data
+        if type(other) is dict:
+            pairs = other.items()
+        elif isinstance(other, _Mapping):
+            pairs = ((key, other[key]) for key in other)
+        elif hasattr(other, "keys"):
+            pairs = ((key, other[key]) for key in other.keys())
+        else:
+            pairs = other
+        self._storeValidated(pairs, data)
+        self._storeValidated(kwds.items(), data)
+
+    def _storeValidated(self, pairs, data):
+        """Validate each key-value pair of an iterable and store it in data, in order.
+        A pair that fails the validation raises; the pairs before it are stored.
+
+        TagSet and FieldSet override this with a cheaper check for the common types.
+        """
+        validateKey = self.validateKey
+        validateValue = self.validateValue
+        for key, value in pairs:
+            validateKey(key)
+            validateValue(value)
+            data[key] = value
+
+    def keys(self):
+        """The keys, as a view of the underlying dictionary"""
+        return self.data.keys()
+
+    def items(self):
+        """The key-value pairs, as a view of the underlying dictionary"""
+        return self.data.items()
+
+    def values(self):
+        """The values, as a view of the underlying dictionary"""
+        return self.data.values()
+
+    def copy(self):
+        """Return a copy, of the same class. The pairs are validated already, so they
+        are copied as they are: UserDict.copy would validate every pair again."""
+        new = self.__class__.__new__(self.__class__)
+        new.__dict__.update(self.__dict__)
+        new.__dict__["data"] = self.data.copy()
+        return new
+
+    __copy__ = copy
+
+
+class TagSet(_ValidatedDict):
     """A set of measured values.
     Since a TagSet is created automatically when passing a dictionary as the 'tags'
     argument of the Point constructor, one usually does not have to instantiate
@@ -17,17 +126,6 @@ class TagSet(UserDict):
     This corresponds to an InfluxDB tag set, see also:
     https://docs.influxdata.com/influxdb/v2.6/reference/key-concepts/data-elements/
     """
-
-    def __setitem__(self, key: str, value: str):
-        """Set a tag set key-value pair
-
-        Args:
-            key (str): A valid tag key
-            value (str): A valid tag value
-        """
-        TagSet.validateKey(key)
-        TagSet.validateValue(value)
-        super().__setitem__(key, value)
 
     @staticmethod
     def validateKey(key: str):
@@ -75,6 +173,23 @@ class TagSet(UserDict):
         if "\n" in value:
             raise ValueError("Newline characters are not allowed in tag values")
 
+    def _storeValidated(self, pairs, data):
+        """Validate each key-value pair of an iterable and store it in data, in order.
+
+        validateKey and validateValue are only called for a pair that is not a plain
+        valid one (a non-empty str key without a leading underscore or a newline, and a
+        non-empty str value without a newline). They then raise the same error as
+        always, and they still decide for a subclass of str.
+        """
+        validateKey = self.validateKey
+        validateValue = self.validateValue
+        for key, value in pairs:
+            if type(key) is not str or not key or key[0] == "_" or "\n" in key:
+                validateKey(key)
+            if type(value) is not str or not value or "\n" in value:
+                validateValue(value)
+            data[key] = value
+
     @staticmethod
     def escapeKey(key: str):
         """Convert a tag key into its line-protocol representation, escaping
@@ -88,13 +203,7 @@ class TagSet(UserDict):
         Returns:
             str: The line-protocol representation of the tag key
         """
-        # Not strictly required, but best to do to avoid nonsense when a tag key
-        # ends with a backslash. See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
-        key = key.replace("\\", "\\\\")
-        # See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
-        return key.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
+        return _escapeName(key)
 
     @staticmethod
     def escapeValue(value: str):
@@ -108,13 +217,7 @@ class TagSet(UserDict):
         Returns:
             str: The line-protocol representation of the tag value
         """
-        # Not strictly required, but best to do to avoid nonsense when a tag value ends
-        # with a backslash. See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
-        value = value.replace("\\", "\\\\")
-        # See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
-        return value.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
+        return _escapeName(value)
 
     def toLineProtocol(self):
         """Convert a tag set into its line-protocol representation
@@ -124,12 +227,12 @@ class TagSet(UserDict):
         Returns:
             str: The line-protocol representation of the tag set
         """
-        lst = [f"{TagSet.escapeKey(k)}={TagSet.escapeValue(self[k])}" for k in self]
+        lst = [f"{_escapeName(k)}={_escapeName(v)}" for k, v in self.data.items()]
         lst.sort()
         return ",".join(lst)
 
 
-class FieldSet(UserDict):
+class FieldSet(_ValidatedDict):
     """A set of measured values.
     Since a FieldSet is created automatically when passing a dictionary as the 'fields'
     argument of the Point constructor, one usually does not have to instantiate this
@@ -138,17 +241,6 @@ class FieldSet(UserDict):
     This corresponds to an InfluxDB field set, see also:
     https://docs.influxdata.com/influxdb/v2.6/reference/key-concepts/data-elements/
     """
-
-    def __setitem__(self, key: str, value: "bool|int|float|str"):
-        """Set a field set key-value pair
-
-        Args:
-            key (str): A valid tag key
-            value (str): A valid tag value
-        """
-        FieldSet.validateKey(key)
-        FieldSet.validateValue(value)
-        super().__setitem__(key, value)
 
     @staticmethod
     def validateKey(key: str):
@@ -203,6 +295,33 @@ class FieldSet(UserDict):
                 f"Field value {str(value)} is of the type {str(type(value))}"
             )
 
+    def _storeValidated(self, pairs, data):
+        """Validate each key-value pair of an iterable and store it in data, in order.
+
+        validateKey and validateValue are only called for a pair that is not a plain
+        valid one (a non-empty str key without a leading underscore or a newline; a
+        finite float, an int, a bool, or a str without a newline). They then raise the
+        same error as always, and they still decide for subclasses of these types.
+        """
+        validateKey = self.validateKey
+        validateValue = self.validateValue
+        for key, value in pairs:
+            if type(key) is not str or not key or key[0] == "_" or "\n" in key:
+                validateKey(key)
+            valueType = type(value)
+            if valueType is float:
+                # value - value is 0.0 for a finite float, and NaN for NaN and the
+                # infinities
+                if value - value != 0.0:
+                    validateValue(value)
+            elif (
+                valueType is not int
+                and valueType is not bool
+                and (valueType is not str or "\n" in value)
+            ):
+                validateValue(value)
+            data[key] = value
+
     @staticmethod
     def escapeKey(key: str):
         """Convert a field key into its line-protocol representation, escaping any
@@ -215,13 +334,7 @@ class FieldSet(UserDict):
         Returns:
             str: The line-protocol representation of the field key
         """
-        # Not strictly required, but best to do to avoid nonsense when a field key
-        # ends with a backslash. See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
-        key = key.replace("\\", "\\\\")
-        # See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
-        return key.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
+        return _escapeName(key)
 
     @staticmethod
     def escapeValue(value: "bool|int|float|str"):
@@ -235,6 +348,21 @@ class FieldSet(UserDict):
         Returns:
             str: The line-protocol representation of the field value
         """
+        # The exact types first: one type() call each instead of up to four isinstance
+        # calls. Subclasses (and invalid values) go through the isinstance checks below
+        valueType = type(value)
+        if valueType is float:
+            return str(value)
+        if valueType is int:
+            return f"{value}i"
+        if valueType is bool:
+            return "T" if value else "F"
+        if valueType is str:
+            if "\\" in value or '"' in value:
+                # See:
+                # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#special-characters
+                value = value.replace("\\", "\\\\").replace('"', '\\"')
+            return '"' + value + '"'
         if isinstance(value, bool):
             return "T" if value else "F"
         if isinstance(value, int):
@@ -255,7 +383,8 @@ class FieldSet(UserDict):
         Returns:
             str: The line-protocol representation of the field set
         """
-        lst = [f"{FieldSet.escapeKey(k)}={FieldSet.escapeValue(self[k])}" for k in self]
+        escapeValue = FieldSet.escapeValue
+        lst = [f"{_escapeName(k)}={escapeValue(v)}" for k, v in self.data.items()]
         return ",".join(lst)
 
 
@@ -384,6 +513,9 @@ class Point:
         Returns:
             str: The line-protocol representation of the measurement name
         """
+        # Most names need no escape: look for the characters before copying the name
+        if "\\" not in measurement and "," not in measurement and " " not in measurement:
+            return measurement
         # Not strictly required, but best to do to avoid nonsense when the measurement
         # name ends with a backslash. See:
         # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#escaping-backslashes
@@ -533,3 +665,15 @@ class Point:
             tags=self._tags.copy(),
             fields=self._fields.copy(),
         )
+
+    def __deepcopy__(self, memo):
+        """Return a deep copy of the Point object, for copy.deepcopy
+
+        Everything a point holds besides its namespace, tag set and field set is
+        immutable: a str measurement, str tags, bool, int, float or str fields and a
+        datetime. So a copy of those three is a deep copy, without copy.deepcopy
+        walking every value.
+        """
+        result = self.copy()
+        memo[id(self)] = result
+        return result
