@@ -98,6 +98,68 @@ class TestValidation(unittest.TestCase):
         self.assertIs(type(fields["i"]), int)
 
 
+class TestSingleKeyAndValueValidators(unittest.TestCase):
+    """validateKey and validateValue, which code written for eniris 0.9.5 and before
+    calls, check one key or value with the rules of validateKeys and validateValues."""
+
+    KEYS = [5, None, "", "a\nb", "_a", "a", "a b", "a,b=c"]
+    TAG_VALUES = [3, None, "", "a\nb", "a", "_a", "a b"]
+    FIELD_VALUES = [None, [1.0], b"x", 1j, float("nan"), float("-inf"), "a\nb",
+                    1.5, -0.0, 2, True, "", "text"]
+
+    def assertSameAsTheIterableForm(self, single, iterable, item):
+        try:
+            iterable((item,))
+        except (TypeError, ValueError) as error:
+            with self.assertRaises(type(error)) as raised:
+                single(item)
+            self.assertEqual(str(raised.exception), str(error))
+        else:
+            self.assertIsNone(single(item))
+
+    def testOnTheClassAndOnASet(self):
+        owners = [(TagSet, self.TAG_VALUES), (TagSet({"id": "a"}), self.TAG_VALUES),
+                  (FieldSet, self.FIELD_VALUES), (FieldSet({"x": 1.0}), self.FIELD_VALUES)]
+        for owner, values in owners:
+            for key in self.KEYS:
+                with self.subTest(owner=owner, key=key):
+                    self.assertSameAsTheIterableForm(
+                        owner.validateKey, owner.validateKeys, key)
+            for value in values:
+                with self.subTest(owner=owner, value=value):
+                    self.assertSameAsTheIterableForm(
+                        owner.validateValue, owner.validateValues, value)
+
+    def testTheRulesOfASubclassApply(self):
+        class UpperTagSet(TagSet):
+            @staticmethod
+            def validateValues(values):
+                TagSet.validateValues(values)
+                for value in values:
+                    if not value.isupper():
+                        raise ValueError("Tag values must be upper case")
+
+        UpperTagSet.validateValue("ABC")
+        with self.assertRaises(ValueError):
+            UpperTagSet.validateValue("abc")
+        with self.assertRaises(TypeError):
+            UpperTagSet.validateValue(3)
+
+    def testOneTagValueValidatedBeforeAssigningTheData(self):
+        # What the SmartgridOne controller does for every node of a status message
+        base = TagSet({"type": "warning", "source": "scheduler"})
+        nodeId = "battery-1"
+        TagSet.validateValue(nodeId)
+        tags = TagSet()
+        tags.data = {"nodeId": nodeId, **base.data}
+        point = makePoint(tags=tags)
+        self.assertTrue(point.toLineProtocol().startswith(
+            "homeSensors,nodeId=battery-1,source=scheduler,type=warning "))
+        for invalid in ("", "a\nb", None):
+            with self.assertRaises((TypeError, ValueError)):
+                TagSet.validateValue(invalid)
+
+
 class TestViews(unittest.TestCase):
     def testKeysItemsValuesFollowChanges(self):
         fields = FieldSet({"a": 1.0})

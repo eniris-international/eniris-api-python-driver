@@ -70,7 +70,8 @@ class _ValidatedDict(UserDict):
 
     Subclasses define the validation once, in the static methods validateKeys and
     validateValues. These take an iterable, so that a whole dictionary is validated
-    by two calls instead of two calls per pair.
+    by two calls instead of two calls per pair. validateKey and validateValue check
+    a single key or value with those two.
     """
 
     @staticmethod
@@ -84,6 +85,26 @@ class _ValidatedDict(UserDict):
         """Check wether every element of an iterable is a valid value. Overridden by
         the subclasses."""
         raise NotImplementedError("This method should be overridden in child classes")
+
+    @classmethod
+    def validateKey(cls, key):
+        """Check wether the argument is a valid key: validateKeys for a single key.
+        Code written for eniris 0.9.5 and before calls it.
+
+        Returns:
+            None: An exception is raised when the argument is not a valid key
+        """
+        cls.validateKeys((key,))
+
+    @classmethod
+    def validateValue(cls, value):
+        """Check wether the argument is a valid value: validateValues for a single
+        value. Code written for eniris 0.9.5 and before calls it.
+
+        Returns:
+            None: An exception is raised when the argument is not a valid value
+        """
+        cls.validateValues((value,))
 
     def __setitem__(self, key, value):
         """Set a key-value pair, after validating both
