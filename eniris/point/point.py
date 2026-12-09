@@ -26,6 +26,43 @@ def _escapeName(name: str) -> str:
     return name
 
 
+# The line protocol is laid out by the three functions below, and nowhere else. They
+# take plain key-value pairs, so that the buffered writers can make a line from what
+# they hold, without building a Point for it first.
+
+
+def _tagsToLineProtocol(tags) -> str:
+    """The line-protocol representation of an iterable of valid tag key-value pairs:
+    the escaped pairs, sorted and separated by commas."""
+    lst = [f"{_escapeName(k)}={_escapeName(v)}" for k, v in tags]
+    lst.sort()
+    return ",".join(lst)
+
+
+def _fieldsToLineProtocol(fields) -> str:
+    """The line-protocol representation of an iterable of valid field key-value
+    pairs: the escaped pairs, in their order and separated by commas."""
+    escapeValue = FieldSet.escapeValue
+    return ",".join([f"{_escapeName(k)}={escapeValue(v)}" for k, v in fields])
+
+
+def _toLineProtocol(measurement: str, tags, fields, time: "datetime|None") -> str:
+    """The line-protocol representation of a point, given its valid measurement, its
+    tag and field key-value pairs and its time."""
+    tagsLine = _tagsToLineProtocol(tags)
+    return (
+        Point.escapeMeasurement(measurement)
+        + ("," + tagsLine if tagsLine else "")
+        + " "
+        + _fieldsToLineProtocol(fields)
+        + (
+            " " + str(int(time.timestamp() * 1_000_000_000))
+            if time is not None
+            else ""
+        )
+    )
+
+
 class _ValidatedDict(UserDict):
     """The common base of TagSet and FieldSet: a UserDict that validates every
     key-value pair once, when it is set. Reading, iterating and copying work on the
@@ -215,9 +252,7 @@ class TagSet(_ValidatedDict):
         Returns:
             str: The line-protocol representation of the tag set
         """
-        lst = [f"{_escapeName(k)}={_escapeName(v)}" for k, v in self.data.items()]
-        lst.sort()
-        return ",".join(lst)
+        return _tagsToLineProtocol(self.data.items())
 
 
 class FieldSet(_ValidatedDict):
@@ -332,9 +367,7 @@ class FieldSet(_ValidatedDict):
         Returns:
             str: The line-protocol representation of the field set
         """
-        escapeValue = FieldSet.escapeValue
-        lst = [f"{_escapeName(k)}={escapeValue(v)}" for k, v in self.data.items()]
-        return ",".join(lst)
+        return _fieldsToLineProtocol(self.data.items())
 
 
 @dataclass
@@ -576,16 +609,11 @@ class Point:
         Returns:
             str: The line-protocol representation of the measurement name
         """
-        return (
-            Point.escapeMeasurement(self._measurement)
-            + ("," + self._tags.toLineProtocol() if len(self._tags) > 0 else "")
-            + " "
-            + self._fields.toLineProtocol()
-            + (
-                " " + str(int(self._time.timestamp() * 1_000_000_000))
-                if self._time is not None
-                else ""
-            )
+        return _toLineProtocol(
+            self._measurement,
+            self._tags.data.items(),
+            self._fields.data.items(),
+            self._time,
         )
 
     def toJson(self):

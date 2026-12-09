@@ -6,7 +6,7 @@ from threading import RLock, Thread, Condition
 from typing import Optional, Union, Tuple, FrozenSet
 
 from eniris.point import Point, Namespace, FieldSet
-from eniris.point.point import _escapeName
+from eniris.point.point import _escapeName, _toLineProtocol
 from eniris.point.writer.writer import PointToTelemessageWriter
 from eniris.telemessage import Telemessage
 from eniris.telemessage.writer import TelemessageWriter
@@ -61,7 +61,7 @@ class PointBuffer:
         self.nrBytes = 0
 
     def calculateNrExtraBytes(
-        self, point: Point, pointKey: Optional[PointKey] = None
+        self, point: Point, *, pointKey: Optional[PointKey] = None
     ) -> int:
         """Calculate the change in the number of bytes of the buffer line protocol
         representation when a given Point would be added.
@@ -105,6 +105,7 @@ class PointBuffer:
     def append(
         self,
         point: Point,
+        *,
         nrExtraBytes: Optional[int] = None,
         pointKey: Optional[PointKey] = None,
     ):
@@ -122,7 +123,7 @@ class PointBuffer:
         if pointKey is None:
             pointKey = createPointKey(point)
         if nrExtraBytes is None:
-            nrExtraBytes = self.calculateNrExtraBytes(point, pointKey)
+            nrExtraBytes = self.calculateNrExtraBytes(point, pointKey=pointKey)
         self.nrBytes += nrExtraBytes
         existingFields = self.pointMap.get(pointKey)
         if existingFields is None:
@@ -156,29 +157,16 @@ class PointBuffer:
         # The lines are made straight from the buffer: the same lines as
         # toLineProtocol() of the points toPoints() would rebuild, without building and
         # validating those points again (every pair in the buffer was validated when
-        # its point was made)
-        escapeMeasurement = Point.escapeMeasurement
-        escapeValue = FieldSet.escapeValue
-        lines = []
-        for (measurement, timeNs, tagSet), fields in self.pointMap.items():
-            tags = [f"{_escapeName(key)}={_escapeName(value)}" for key, value in tagSet]
-            tags.sort()
-            # The time goes through a datetime, as in toPoints(), so that it is rounded
-            # exactly as before
-            timestamp = datetime.fromtimestamp(
-                timeNs / NANOSECOND_CONVERSION, tz=timezone.utc
-            ).timestamp()
-            line = (
-                escapeMeasurement(measurement)
-                + ("," + ",".join(tags) if tags else "")
-                + " "
-                + ",".join(
-                    [f"{_escapeName(key)}={escapeValue(value)}" for key, value in fields.items()]
-                )
-                + " "
-                + str(int(timestamp * 1_000_000_000))
-            )
-            lines.append(line.encode("utf-8"))
+        # its point was made). The time is the datetime toPoints() would give the point
+        lines = [
+            _toLineProtocol(
+                measurement,
+                tagSet,
+                fields.items(),
+                datetime.fromtimestamp(timeNs / NANOSECOND_CONVERSION, tz=timezone.utc),
+            ).encode("utf-8")
+            for (measurement, timeNs, tagSet), fields in self.pointMap.items()
+        ]
         return Telemessage(self.namespace.toUrlParameters(), lines)
 
 
@@ -235,7 +223,7 @@ class PointBufferDict:
                 # The key and the size of the point are worked out once, and handed to
                 # append
                 pointKey = createPointKey(point)
-                nrExtraBytes = buffer.calculateNrExtraBytes(point, pointKey)
+                nrExtraBytes = buffer.calculateNrExtraBytes(point, pointKey=pointKey)
                 if (
                     buffer.nrBytes > 0
                     and buffer.nrBytes + nrExtraBytes > self.maximumBatchSizeBytes
@@ -244,11 +232,13 @@ class PointBufferDict:
                     self._nrBytes -= buffer.nrBytes
                     buffer = PointBuffer(point.namespace)
                     self._namespace2buffer[namespaceKey] = buffer
-                    nrExtraBytes = buffer.calculateNrExtraBytes(point, pointKey)
+                    nrExtraBytes = buffer.calculateNrExtraBytes(
+                        point, pointKey=pointKey
+                    )
                 # To keep self._nrBytes consistent, we remove the buffer's byte size,
                 # add an element to the buffer, and then add the new buffer bytesize
                 self._nrBytes -= buffer.nrBytes
-                buffer.append(point, nrExtraBytes, pointKey)
+                buffer.append(point, nrExtraBytes=nrExtraBytes, pointKey=pointKey)
                 self._nrBytes += buffer.nrBytes
             # Check whether an immediate flush is required
             if self._nrBytes > self.maximumBufferSizeBytes:
@@ -377,7 +367,7 @@ class BufferedPointToTelemessageWriter(PointToTelemessageWriter):
                     )
             else:
                 self.output.writeTelemessage(message)
-                
+
     def close(self):
         """Destructor method for the BufferedPointToTelemessageWriter. Stops the
         daemon and flushes any remaining messages."""
@@ -460,7 +450,6 @@ class BufferedPointToTelemessageWriterDaemon(Thread):
                     sleepTimeS = minCreationS + self.lingerTimeS - time.monotonic()
                     if sleepTimeS > 0:
                         self.pointBufferDict._stoppingCondition.wait(sleepTimeS)
-
 
 
 class NaiveBufferedPointToTelemessageWriter(PointToTelemessageWriter):
@@ -566,7 +555,7 @@ class NaiveBufferedPointToTelemessageWriter(PointToTelemessageWriter):
         """
         for message in messages:
             self.output.writeTelemessage(message)
-                
+
     def close(self):
         """Destructor method for the BufferedPointToTelemessageWriter. Stops the
         daemon and flushes any remaining messages."""
@@ -578,4 +567,3 @@ class NaiveBufferedPointToTelemessageWriter(PointToTelemessageWriter):
 
     def __del__(self):
         self.close()
-

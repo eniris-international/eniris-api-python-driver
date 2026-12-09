@@ -172,9 +172,9 @@ class TestPointBuffer(unittest.TestCase):
         withoutArguments = PointBuffer(V1Namespace(**NAMESPACE))
         for point in makePoints():
             pointKey = createPointKey(point)
-            nrExtraBytes = withArguments.calculateNrExtraBytes(point, pointKey)
+            nrExtraBytes = withArguments.calculateNrExtraBytes(point, pointKey=pointKey)
             self.assertEqual(nrExtraBytes, withArguments.calculateNrExtraBytes(point))
-            withArguments.append(point, nrExtraBytes, pointKey)
+            withArguments.append(point, nrExtraBytes=nrExtraBytes, pointKey=pointKey)
             withoutArguments.append(point)
         self.assertEqual(withArguments.pointMap, withoutArguments.pointMap)
         self.assertEqual(withArguments.nrBytes, withoutArguments.nrBytes)
