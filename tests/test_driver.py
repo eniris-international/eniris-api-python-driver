@@ -14,11 +14,7 @@ from unittest import mock
 import requests
 
 from eniris import driver as driverModule
-from eniris.driver import (
-    ApiDriver,
-    AuthenticationFailure,
-    REJECTED_REFRESHTOKEN_LOGIN_INTERVAL_S,
-)
+from eniris.driver import ApiDriver, AuthenticationFailure, LOGIN_INTERVAL_S
 
 AUTH_URL = "https://authentication.test"
 API_URL = "https://api.test"
@@ -168,13 +164,12 @@ class AuthenticationTest(unittest.TestCase):
             stored[1],
         )
 
-    def ageRefreshtoken(self, days: int):
+    def ageRefreshtoken(self, age: datetime.timedelta):
+        """Setting the token also makes the driver forget its last login, as if
+        that was long ago too"""
         stored = self.driver.refreshDtAndToken
         assert stored is not None
-        self.driver.refreshDtAndToken = (
-            stored[0] - datetime.timedelta(days=days),
-            stored[1],
-        )
+        self.driver.refreshDtAndToken = (stored[0] - age, stored[1])
 
     def storedRefreshtoken(self) -> str:
         stored = self.driver.refreshDtAndToken
@@ -182,10 +177,18 @@ class AuthenticationTest(unittest.TestCase):
         return stored[1]
 
     def loggedInDriverWithRevokedRefreshtoken(self):
-        """A driver which worked until the server revoked its refresh token"""
+        """A driver which worked until the server revoked its refresh token, a day
+        after handing it out"""
         self.assertEqual(self.driver.get("/v1/device").text, "data")
         self.server.revokeRefreshtokens()
         self.ageAccesstoken()
+        self.ageRefreshtoken(datetime.timedelta(days=1))
+
+    def assertLoginNotRepeated(self):
+        with self.assertRaisesRegex(
+            AuthenticationFailure, "Unable to login: the previous login "
+        ):
+            self.driver.accesstoken()
 
     def assertRejected(self, text="Unable to collect an access token: .*INVALID_TOKEN"):
         with self.assertRaisesRegex(AuthenticationFailure, text):
@@ -217,7 +220,7 @@ class AuthenticationTest(unittest.TestCase):
             [("GET", f"{API_URL}/v1/device"), ("POST", f"{API_URL}/v1/device")],
         )
 
-    def testFailedLoginKeepsTheRejectedTokenAndIsNotRepeatedAtOnce(self):
+    def testFailedLoginAfterARejectedTokenIsNotRepeatedAtOnce(self):
         answers = [
             ((503, "Service Unavailable"), AuthenticationFailure),
             (requests.Timeout(), AuthenticationFailure),
@@ -232,19 +235,20 @@ class AuthenticationTest(unittest.TestCase):
                 with self.assertLogs(level="WARNING"), self.assertRaises(expectedError):
                     self.driver.accesstoken()
                 self.assertEqual(self.server.logins, 2)
-                self.assertEqual(self.storedRefreshtoken(), "refresh-1")
+                # The rejected token is gone: the driver is one without a token
+                self.assertIsNone(self.driver.refreshDtAndToken)
 
-                # The next calls fail on the rejected token without a login
-                self.nowS += REJECTED_REFRESHTOKEN_LOGIN_INTERVAL_S - 1
+                # The next calls fail without asking the server anything
+                self.nowS += LOGIN_INTERVAL_S - 1
                 for _ in range(3):
-                    self.assertRejected()
+                    self.assertLoginNotRepeated()
                 self.assertEqual(self.server.logins, 2)
+                self.assertEqual(self.server.accesstokenRequests, 2)
 
                 # Once the interval has passed, a login is tried again
                 self.server.loginAnswer = None
                 self.nowS += 2
-                with self.assertLogs(level="WARNING"):
-                    self.assertEqual(self.driver.get("/v1/device").text, "data")
+                self.assertEqual(self.driver.get("/v1/device").text, "data")
                 self.assertEqual(self.server.logins, 3)
 
     def testSlowFailedLoginIsNotFollowedByTheNextAtOnce(self):
@@ -255,7 +259,7 @@ class AuthenticationTest(unittest.TestCase):
         self.loggedInDriverWithRevokedRefreshtoken()
 
         def unansweredLogin():
-            self.nowS += REJECTED_REFRESHTOKEN_LOGIN_INTERVAL_S + 5
+            self.nowS += LOGIN_INTERVAL_S + 5
             return requests.Timeout()
 
         self.server.loginAnswer = unansweredLogin
@@ -263,36 +267,86 @@ class AuthenticationTest(unittest.TestCase):
             self.assertRejected("Unable to login: the API did not respond in time")
         self.assertEqual(self.server.logins, 2)
 
-        self.assertRejected()
-        self.nowS += REJECTED_REFRESHTOKEN_LOGIN_INTERVAL_S - 1
-        self.assertRejected()
+        self.assertLoginNotRepeated()
+        self.nowS += LOGIN_INTERVAL_S - 1
+        self.assertLoginNotRepeated()
         self.assertEqual(self.server.logins, 2)
 
         self.server.loginAnswer = None
         self.nowS += 2
+        self.assertEqual(self.driver.get("/v1/device").text, "data")
+        self.assertEqual(self.server.logins, 3)
+
+    def testFirstLoginWhichFailsIsNotRepeatedAtOnce(self):
+        """The same rule for a driver which never had a refresh token"""
+        self.controlTheClock()
+        self.server.loginAnswer = (503, "Service Unavailable")
+        self.assertRejected("Unable to login: Service Unavailable")
+        self.assertLoginNotRepeated()
+        self.assertEqual(self.server.logins, 1)
+
+        self.server.loginAnswer = None
+        self.nowS += LOGIN_INTERVAL_S + 1
+        self.assertEqual(self.driver.get("/v1/device").text, "data")
+        self.assertEqual(self.server.logins, 2)
+
+    def testSettingTheRefreshtokenForgetsTheFailedLogin(self):
+        """As when the caller of the driver wants a login to be tried again"""
+        self.server.loginAnswer = (503, "Service Unavailable")
+        self.assertRejected("Unable to login: Service Unavailable")
+        self.assertLoginNotRepeated()
+        self.server.loginAnswer = None
+        self.driver.refreshDtAndToken = None
+        self.assertEqual(self.driver.get("/v1/device").text, "data")
+        self.assertEqual(self.server.logins, 2)
+
+    def testSettingTheRefreshtokenForgetsTheAccesstoken(self):
+        """The access token came from the refresh token which is replaced"""
+        self.driver.get("/v1/device")
+        other = self.makeDriver()
+        other.get("/v1/device")
+        self.driver.refreshDtAndToken = other.refreshDtAndToken
+        self.assertIsNone(self.driver.accessDtAndToken)
+        self.assertEqual(self.driver.get("/v1/device").text, "data")
+        self.assertEqual(self.server.accesstokenRequests, 3)
+        self.assertEqual(self.server.logins, 2)
+
+    def testSettingTheCredentialsForgetsTheTokensAndTheFailedLogin(self):
+        self.driver.get("/v1/device")
+        self.driver.credentials = ("user", "typo")
+        self.assertEqual(self.driver.credentials, ("user", "typo"))
+        self.assertIsNone(self.driver.refreshDtAndToken)
+        self.assertIsNone(self.driver.accessDtAndToken)
+        self.assertRejected("Unable to login: INVALID_CREDENTIALS")
+        self.assertLoginNotRepeated()
+
+        self.driver.credentials = ("user", "secret")
+        self.assertEqual(self.driver.get("/v1/device").text, "data")
+        self.assertEqual(self.server.logins, 3)
+
+    def testFailedLoginForAnExpiredTokenIsNotRepeatedAtOnce(self):
+        self.driver.get("/v1/device")
+        self.ageAccesstoken()
+        self.ageRefreshtoken(datetime.timedelta(days=14))
+        self.server.loginAnswer = (503, "Service Unavailable")
+        self.assertRejected("Unable to login: Service Unavailable")
+        self.assertLoginNotRepeated()
+        self.assertEqual(self.server.logins, 2)
+        self.assertEqual(self.server.renewals, 0)
+
+    def testLoginAfterARejectedTokenKeepsTheRetriesOfTheDriver(self):
+        self.driver = self.makeDriver(maximumRetries=4)
+        self.loggedInDriverWithRevokedRefreshtoken()
+        self.server.loginAnswer = (503, "Service Unavailable")
+
+        def serverRecovers(_delayS):
+            self.server.loginAnswer = None
+
+        sleep = self.patchSleep(serverRecovers)
         with self.assertLogs(level="WARNING"):
             self.assertEqual(self.driver.get("/v1/device").text, "data")
         self.assertEqual(self.server.logins, 3)
-
-    def testLoginAfterARejectedTokenIsOneAttempt(self):
-        """The retries of the driver (each one after a 503 waits 60 s) are not
-        used for this login: the interval takes their place"""
-        answers = [
-            ((503, "Service Unavailable"), AuthenticationFailure),
-            (requests.Timeout(), AuthenticationFailure),
-            (requests.ConnectionError(), requests.ConnectionError),
-        ]
-        for loginAnswer, expectedError in answers:
-            with self.subTest(loginAnswer=loginAnswer):
-                self.setUp()
-                self.driver = self.makeDriver(maximumRetries=4)
-                sleep = self.patchSleep()
-                self.loggedInDriverWithRevokedRefreshtoken()
-                self.server.loginAnswer = loginAnswer
-                with self.assertLogs(level="WARNING"), self.assertRaises(expectedError):
-                    self.driver.accesstoken()
-                self.assertEqual(self.server.logins, 2)
-                sleep.assert_not_called()
+        sleep.assert_called_once()
 
     def testFirstLoginKeepsTheRetriesOfTheDriver(self):
         self.driver = self.makeDriver(maximumRetries=4)
@@ -312,10 +366,44 @@ class AuthenticationTest(unittest.TestCase):
         self.server.password = "changed"
         with self.assertLogs(level="WARNING"):
             self.assertRejected("Unable to login: INVALID_CREDENTIALS")
-        self.assertRejected()
+        self.assertRejected("previous login failed .*INVALID_CREDENTIALS")
         self.assertEqual(self.server.logins, 2)
 
+    def testUsernameAndPasswordStillWorkAndAreDeprecated(self):
+        self.driver = self.makeDriver(username=None, password=None)
+        with self.assertWarnsRegex(DeprecationWarning, "ApiDriver.username") as warned:
+            self.assertIsNone(self.driver.username)
+        # The warning points at the code which uses the attribute
+        self.assertEqual(warned.filename, __file__)
+        with self.assertWarnsRegex(DeprecationWarning, "ApiDriver.username"):
+            self.driver.username = "user"
+        with self.assertWarnsRegex(DeprecationWarning, "ApiDriver.password"):
+            self.driver.password = "secret"
+        with self.assertWarnsRegex(DeprecationWarning, "ApiDriver.password"):
+            self.assertEqual(self.driver.password, "secret")
+        self.assertEqual(self.driver.credentials, ("user", "secret"))
+        self.assertEqual(self.driver.get("/v1/device").text, "data")
+
+    def testOtherCredentialsAreTriedAtOnce(self):
+        """A login which failed does not hold back one with another password, as
+        when a user types it again"""
+        self.driver = self.makeDriver(password="typo")
+        self.assertRejected("Unable to login: INVALID_CREDENTIALS")
+        self.assertLoginNotRepeated()
+        self.driver.credentials = ("user", "secret")
+        self.assertEqual(self.driver.get("/v1/device").text, "data")
+        self.assertEqual(self.server.logins, 2)
+
+    def assertNewTokenRejectedWithoutLogin(self):
+        with self.assertLogs(level="WARNING"), self.assertRaisesRegex(
+            AuthenticationFailure,
+            "Unable to login: the previous login was less than",
+        ):
+            self.driver.accesstoken()
+
     def testNewTokenWhichIsRejectedToo(self):
+        """A server which rejects every refresh token it hands out gets one login
+        per interval, however often the driver is called"""
         self.controlTheClock()
         self.loggedInDriverWithRevokedRefreshtoken()
         self.server.accesstokenAnswer = REJECTED
@@ -324,42 +412,51 @@ class AuthenticationTest(unittest.TestCase):
         self.assertEqual(self.server.logins, 2)
         self.assertEqual(self.server.accesstokenRequests, 3)
 
-        self.assertRejected()
+        # The next call drops the token of that login, and does not log in
+        self.assertNewTokenRejectedWithoutLogin()
+        self.assertIsNone(self.driver.refreshDtAndToken)
+        self.nowS += LOGIN_INTERVAL_S - 1
+        for _ in range(3):
+            self.assertLoginNotRepeated()
         self.assertEqual(self.server.logins, 2)
         self.assertEqual(self.server.accesstokenRequests, 4)
 
-        self.nowS += REJECTED_REFRESHTOKEN_LOGIN_INTERVAL_S + 1
-        with self.assertLogs(level="WARNING"):
-            self.assertRejected()
+        self.nowS += 2
+        self.assertNewTokenRejectedWithoutLogin()
         self.assertEqual(self.server.logins, 3)
+        self.assertEqual(self.server.accesstokenRequests, 5)
 
     def testRejectionRightAfterTheFirstLoginCausesNoSecondLogin(self):
         self.server.accesstokenAnswer = REJECTED
-        self.assertRejected()
+        self.assertNewTokenRejectedWithoutLogin()
         self.assertEqual(self.server.logins, 1)
         self.assertEqual(self.server.accesstokenRequests, 1)
 
-    def testRejectionRightAfterTheLoginOfAnOldTokenCausesNoSecondLogin(self):
+    def testRejectionRightAfterTheLoginForAnExpiredTokenCausesNoSecondLogin(self):
         self.driver.get("/v1/device")
         self.ageAccesstoken()
-        self.ageRefreshtoken(days=14)
+        self.ageRefreshtoken(datetime.timedelta(days=14))
         self.server.accesstokenAnswer = REJECTED
-        self.assertRejected()
+        self.assertNewTokenRejectedWithoutLogin()
         self.assertEqual(self.server.logins, 2)
 
-    def testRejectionRightAfterARenewalCausesNoLogin(self):
+    def testRejectionRightAfterARenewalCausesOneLogin(self):
+        """The renewed token did not come from a login, so it is replaced at once"""
         self.driver.get("/v1/device")
         self.ageAccesstoken()
-        self.ageRefreshtoken(days=8)
+        self.ageRefreshtoken(datetime.timedelta(days=8))
         self.server.accesstokenAnswer = REJECTED
-        self.assertRejected()
+        with self.assertLogs(level="WARNING"):
+            self.assertRejected()
         self.assertEqual(self.server.renewals, 1)
-        self.assertEqual(self.storedRefreshtoken(), "renewed-1")
-        self.assertEqual(self.server.logins, 1)
+        self.assertEqual(self.storedRefreshtoken(), "refresh-2")
+        self.assertEqual(self.server.logins, 2)
+        self.assertNewTokenRejectedWithoutLogin()
+        self.assertEqual(self.server.logins, 2)
 
     def testRevokedTokenWhichCouldNotBeRenewedIsReplaced(self):
         self.loggedInDriverWithRevokedRefreshtoken()
-        self.ageRefreshtoken(days=8)
+        self.ageRefreshtoken(datetime.timedelta(days=8))
         with self.assertLogs(level="WARNING") as logs:
             self.assertEqual(self.driver.get("/v1/device").text, "data")
         self.assertIn("Unable to renew the refresh token", logs.output[0])
@@ -378,10 +475,20 @@ class AuthenticationTest(unittest.TestCase):
                 self.assertEqual(self.storedRefreshtoken(), "refresh-1")
 
     def testDriverWithoutCredentialsDoesNotLogIn(self):
+        """A driver which was only given a refresh token, until it is given a
+        username and password"""
         self.driver = self.makeDriver(username=None, password=None)
-        self.driver.refreshDtAndToken = (datetime.datetime.now(), "from-a-file")
-        self.assertRejected()
+        yesterday = datetime.datetime.now() - datetime.timedelta(days=1)
+        self.driver.refreshDtAndToken = (yesterday, "from-a-file")
+        with self.assertLogs(level="WARNING"):
+            self.assertRejected("Unable to login: the driver has no username")
+        self.assertRejected("Unable to login: the driver has no username")
         self.assertEqual(self.server.logins, 0)
+        self.assertEqual(self.server.accesstokenRequests, 1)
+
+        self.driver.credentials = ("user", "secret")
+        self.assertEqual(self.driver.get("/v1/device").text, "data")
+        self.assertEqual(self.server.logins, 1)
 
     def testRefusalByTheApiIsReturnedWithoutLogin(self):
         self.driver.get("/v1/device")

@@ -1,9 +1,11 @@
 #!/usr/bin/python
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
+from dataclasses import dataclass
 import datetime
 import logging
 import time
 import math
+import warnings
 from threading import RLock
 from http import HTTPStatus
 
@@ -152,7 +154,44 @@ def retryRequest(
 
 REFRESHTOKEN_LIFETIME_DURATION_S = 13 * 24 * 60 * 60
 REFRESHTOKEN_FRESHNESS_DURATION_S = 7 * 24 * 60 * 60
-REJECTED_REFRESHTOKEN_LOGIN_INTERVAL_S = 60
+# A driver does not log in again within this time after its last login, whether that
+# one gave a refresh token or failed
+LOGIN_INTERVAL_S = 60
+
+
+DtAndToken = Tuple[datetime.datetime, str]
+"""A token, with the moment it was handed out"""
+
+
+@dataclass(frozen=True)
+class _Login:
+    """A login the driver tried"""
+
+    endS: float
+    """The moment the login ended, as given by time.monotonic"""
+    error: "Optional[str]"
+    """Why it failed: the message of the exception it raised. None for a login
+    which gave a refresh token"""
+
+
+@dataclass
+class _RefreshTokenState:
+    """What a driver knows about its refresh token. Guarded by the refreshTokenLock"""
+
+    dtAndToken: "Optional[DtAndToken]" = None
+    """The refresh token. It need not come from lastLogin: it may have been renewed
+    or set since, or dropped because the authentication server rejected it"""
+    lastLogin: "Optional[_Login]" = None
+    """The last login the driver tried, which holds back the next one"""
+
+
+def _warnDeprecatedCredential(name: str):
+    """Warn the code which uses ApiDriver.username or ApiDriver.password"""
+    warnings.warn(
+        f"ApiDriver.{name} is deprecated, use ApiDriver.credentials instead",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 class ApiDriver:
@@ -196,8 +235,7 @@ class ApiDriver:
               calls. If None, a requests.Session without extra options is created. \
               Defaults to None
         """
-        self.username = username
-        self.password = password
+        self._credentials: "Tuple[Optional[str], Optional[str]]" = (username, password)
         self.authUrl = authUrl
         self.apiUrl = apiUrl
         self.timeoutS = timeoutS
@@ -208,98 +246,155 @@ class ApiDriver:
             DEFAULT_RETRY_CODES if retryStatusCodes is None else retryStatusCodes
         )
         self.refreshTokenLock = RLock()
-        self.refreshDtAndToken = None
-        self._rejectedRefreshtokenLoginS: "Optional[float]" = None
         self.accessTokenLock = RLock()
-        self.accessDtAndToken = None
+        # Guarded by the refreshTokenLock
+        self._refreshTokenState = _RefreshTokenState()
+        # Guarded by the accessTokenLock: the access token which the authentication
+        # server gave for the refresh token. Code which needs both locks takes the
+        # accessTokenLock first
+        self._accessTokenState: "Optional[DtAndToken]" = None
         self.session = requests.Session() if session is None else session
 
-    def _loginWithCredentials(self, maximumRetries: "Optional[int]" = None):
-        """Log in with the username and password. The refresh token which is stored
-        in the driver is left as it is
+    @property
+    def credentials(self) -> "Tuple[Optional[str], Optional[str]]":
+        """The username and the password the driver logs in with. Either is None for
+        a driver which was not given it.
 
-        Args:
-            maximumRetries (int, optional): How many times to try again in case of a \
-              failure. Defaults to the maximumRetries of the driver
-
-        Raises:
-            AuthenticationFailure: The login was refused or not answered in time
-
-        Returns:
-            tuple: The moment of the login and the refresh token it resulted in
+        Everything the driver holds to authenticate with belongs to its username and
+        password. So setting them makes the driver forget its refresh token, its
+        access token and its last login: it logs in at its next call. The
+        refresh token is not logged out: call close() first for that.
         """
-        currentDt = datetime.datetime.now()
-        data = {"username": self.username, "password": self.password}
-        try:
-            resp = retryRequest(
-                self.session.post,
-                f"{self.authUrl}/auth/login",
-                json=data,
-                timeout=self.timeoutS,
-                maximumRetries=(
-                    self.maximumRetries if maximumRetries is None else maximumRetries
-                ),
-                initialRetryDelayS=self.initialRetryDelayS,
-                maximumRetryDelayS=self.maximumRetryDelayS,
-                retryStatusCodes=self.retryStatusCodes,
-            )
-            if resp.status_code != 200:
-                raise AuthenticationFailure(f"Unable to login: {resp.text}")
-        except requests.Timeout as ex:
-            raise AuthenticationFailure(
-                "Unable to login: the API did not respond in time"
-            ) from ex
-        return (currentDt, resp.text)
+        return self._credentials
 
-    def _replaceRejectedRefreshtoken(self, rejectedDtAndToken) -> bool:
-        """Log in again after the authentication server rejected (HTTP 401) a refresh
-        token which should, judging by its age, still be valid: it was revoked, or
-        the server does not know it anymore.
+    @credentials.setter
+    def credentials(self, credentials: "Tuple[Optional[str], Optional[str]]"):
+        username, password = credentials
+        with self.accessTokenLock, self.refreshTokenLock:
+            self._credentials = (username, password)
+            self._refreshTokenState = _RefreshTokenState()
+            self._accessTokenState = None
 
-        This happens at most once every REJECTED_REFRESHTOKEN_LOGIN_INTERVAL_S
-        seconds, counted from the end of the previous such login, so that a login
-        which takes long (a server which is slow, overloaded or does not answer) is
-        not followed by the next one at once. The login is a single attempt, without
-        the retries of the driver: the interval takes their place. When the login
-        fails, the rejected token stays in place: a driver without a refresh token
-        logs in at every call, a driver with a rejected one only does so when the
-        interval has passed.
+    @property
+    def username(self) -> "Optional[str]":
+        """Deprecated, use credentials: the username of the credentials. Setting it
+        sets the credentials, with the present password"""
+        _warnDeprecatedCredential("username")
+        return self._credentials[0]
 
-        Args:
-            rejectedDtAndToken (tuple, optional): The refresh token which was stored \
-              before the rejected access token request
+    @username.setter
+    def username(self, username: "Optional[str]"):
+        _warnDeprecatedCredential("username")
+        self.credentials = (username, self._credentials[1])
+
+    @property
+    def password(self) -> "Optional[str]":
+        """Deprecated, use credentials: the password of the credentials. Setting it
+        sets the credentials, with the present username"""
+        _warnDeprecatedCredential("password")
+        return self._credentials[1]
+
+    @password.setter
+    def password(self, password: "Optional[str]"):
+        _warnDeprecatedCredential("password")
+        self.credentials = (self._credentials[0], password)
+
+    @property
+    def refreshDtAndToken(self) -> "Optional[DtAndToken]":
+        """The refresh token of the driver with the moment it was handed out, or None
+        when the driver has none.
+
+        Setting it, also to None, gives the driver another refresh token than the
+        one it worked with. What came from that one is forgotten: the access token
+        and the last login. The driver itself does not use this setter.
+        """
+        return self._refreshTokenState.dtAndToken
+
+    @refreshDtAndToken.setter
+    def refreshDtAndToken(self, dtAndToken: "Optional[DtAndToken]"):
+        with self.accessTokenLock, self.refreshTokenLock:
+            self._refreshTokenState = _RefreshTokenState(dtAndToken=dtAndToken)
+            self._accessTokenState = None
+
+    @property
+    def accessDtAndToken(self) -> "Optional[DtAndToken]":
+        """The access token of the driver with the moment it was handed out, or None
+        when the driver has none"""
+        return self._accessTokenState
+
+    @accessDtAndToken.setter
+    def accessDtAndToken(self, dtAndToken: "Optional[DtAndToken]"):
+        with self.accessTokenLock:
+            self._accessTokenState = dtAndToken
+
+    def _login(self):
+        """Log in with the username and password, and store the refresh token this
+        results in.
+
+        The driver does not log in within LOGIN_INTERVAL_S seconds after the end of
+        its last login, whether that one failed or gave a refresh token: until then,
+        this method raises without asking the server. So refused credentials, a
+        server which does not answer, or a server which rejects the refresh tokens
+        it hands out cause one login per interval, not one per call. Setting the
+        credentials or the refresh token makes the driver forget its last login, so
+        another username or password is tried at once.
 
         Raises:
-            AuthenticationFailure: The login was refused or not answered in time
-
-        Returns:
-            bool: True if a new refresh token was stored
+            AuthenticationFailure: The login was refused or not answered in time, \
+              the previous login was too recent, or the driver has no username and \
+              password
         """
         with self.refreshTokenLock:
-            if (
-                rejectedDtAndToken is None
-                or self.refreshDtAndToken is not rejectedDtAndToken
-            ):
-                # The rejected token is the result of a login or a renewal during the
-                # access token request itself: another login will not help
-                return False
-            if self.username is None or self.password is None:
+            username, password = self._credentials
+            if username is None:
                 # A driver which was only given a refresh token cannot log in
-                return False
-            if (
-                self._rejectedRefreshtokenLoginS is not None
-                and time.monotonic() - self._rejectedRefreshtokenLoginS
-                < REJECTED_REFRESHTOKEN_LOGIN_INTERVAL_S
-            ):
-                return False
-            logging.warning(
-                "The authentication server rejected the refresh token, logging in again"
-            )
+                raise AuthenticationFailure(
+                    "Unable to login: the driver has no username"
+                )
+            if password is None:
+                # A driver which was only given a refresh token cannot log in
+                raise AuthenticationFailure(
+                    "Unable to login: the driver has no password"
+                )
+            last = self._refreshTokenState.lastLogin
+            if last is not None and time.monotonic() - last.endS < LOGIN_INTERVAL_S:
+                if last.error is None:
+                    # When the driver itself logs in so soon again, the server
+                    # rejected the refresh token of that login
+                    raise AuthenticationFailure(
+                        "Unable to login: the previous login was less than "
+                        f"{LOGIN_INTERVAL_S} s ago"
+                    )
+                raise AuthenticationFailure(
+                    "Unable to login: the previous login failed less than "
+                    f"{LOGIN_INTERVAL_S} s ago ({last.error})"
+                )
+            currentDt = datetime.datetime.now()
             try:
-                self.refreshDtAndToken = self._loginWithCredentials(maximumRetries=0)
-            finally:
-                self._rejectedRefreshtokenLoginS = time.monotonic()
-            return True
+                try:
+                    resp = retryRequest(
+                        self.session.post,
+                        f"{self.authUrl}/auth/login",
+                        json={"username": username, "password": password},
+                        timeout=self.timeoutS,
+                        maximumRetries=self.maximumRetries,
+                        initialRetryDelayS=self.initialRetryDelayS,
+                        maximumRetryDelayS=self.maximumRetryDelayS,
+                        retryStatusCodes=self.retryStatusCodes,
+                    )
+                except requests.Timeout as ex:
+                    raise AuthenticationFailure(
+                        "Unable to login: the API did not respond in time"
+                    ) from ex
+                if resp.status_code != 200:
+                    raise AuthenticationFailure(f"Unable to login: {resp.text}")
+            except Exception as ex:
+                self._refreshTokenState.lastLogin = _Login(time.monotonic(), str(ex))
+                raise
+            self._refreshTokenState = _RefreshTokenState(
+                dtAndToken=(currentDt, resp.text),
+                lastLogin=_Login(time.monotonic(), None),
+            )
 
     def refreshtoken(self):
         """Get a refresh token to authenticate with the API
@@ -314,7 +409,7 @@ class ApiDriver:
                 or (currentDt - self.refreshDtAndToken[0]).total_seconds()
                 > REFRESHTOKEN_LIFETIME_DURATION_S
             ):  # 13 days
-                self.refreshDtAndToken = self._loginWithCredentials()
+                self._login()
             elif (
                 currentDt - self.refreshDtAndToken[0]
             ).total_seconds() > REFRESHTOKEN_FRESHNESS_DURATION_S:
@@ -328,7 +423,7 @@ class ApiDriver:
                         timeout=self.timeoutS,
                     )
                     if resp.status_code == 200:
-                        self.refreshDtAndToken = (currentDt, resp.text)
+                        self._refreshTokenState.dtAndToken = (currentDt, resp.text)
                     else:
                         # Not the biggest problem, sice the refresh token will still be
                         # valid for a while, but we should log an exception
@@ -361,9 +456,9 @@ class ApiDriver:
         """Get an access token to authenticate with the API
 
         When the authentication server rejects the stored refresh token (HTTP 401),
-        for example because it was revoked, the driver logs in again with the
-        username and password and asks for the access token once more. It does so
-        at most once every REJECTED_REFRESHTOKEN_LOGIN_INTERVAL_S seconds.
+        for example because it was revoked, the driver drops that token and asks for
+        the access token once more, which makes it log in with the username and
+        password. See _login for when it does not: right after its last login.
 
         Returns:
             string: An access token of the format `Bearer token`
@@ -371,27 +466,31 @@ class ApiDriver:
         with self.accessTokenLock:
             currentDt = datetime.datetime.now()
             if (
-                self.accessDtAndToken is None
-                or (currentDt - self.accessDtAndToken[0]).total_seconds() > 3.75 * 60
+                self.accessDtAndToken is not None
+                and (currentDt - self.accessDtAndToken[0]).total_seconds() <= 3.75 * 60
             ):  # 3.75 minutes (max 5 minutes, minus some leeway)
-                try:
-                    storedRefreshDtAndToken = self.refreshDtAndToken
+                return f"Bearer {self.accessDtAndToken[1]}"
+            try:
+                resp = self._requestAccesstoken()
+                if resp.status_code == 401:
+                    logging.warning(
+                        "The authentication server rejected the refresh token, "
+                        "logging in again"
+                    )
+                    with self.refreshTokenLock:
+                        self._refreshTokenState.dtAndToken = None
                     resp = self._requestAccesstoken()
-                    if resp.status_code == 401 and self._replaceRejectedRefreshtoken(
-                        storedRefreshDtAndToken
-                    ):
-                        resp = self._requestAccesstoken()
-                    if resp.status_code != 200:
-                        raise AuthenticationFailure(
-                            f"Unable to collect an access token: {resp.text}"
-                        )
-                except requests.Timeout as ex:
+                if resp.status_code != 200:
                     raise AuthenticationFailure(
-                        "Unable to collect an access token: "
-                        "the API did not respond in time"
-                    ) from ex
-                self.accessDtAndToken = (currentDt, resp.text)
-            return f"Bearer {self.accessDtAndToken[1]}"
+                        f"Unable to collect an access token: {resp.text}"
+                    )
+                self._accessTokenState = (currentDt, resp.text)
+                return f"Bearer {self.accessDtAndToken[1]}"
+            except requests.Timeout as ex:
+                raise AuthenticationFailure(
+                    "Unable to collect an access token: "
+                    "the API did not respond in time"
+                ) from ex
 
     def close(self):
         """Log out from the API"""
@@ -417,8 +516,9 @@ class ApiDriver:
             if resp.status_code in (204, 401):
                 # The refresh token was either succesfully added to the deny list,
                 # or it was already invalid
-                self.refreshDtAndToken = None
-                self.accessDtAndToken = None
+                with self.accessTokenLock, self.refreshTokenLock:
+                    self._refreshTokenState = _RefreshTokenState()
+                    self._accessTokenState = None
             else:
                 raise AuthenticationFailure(f"Unable to logout: {resp.text}")
         except requests.Timeout as ex:
@@ -453,7 +553,7 @@ class ApiDriver:
                 "maximumRetryDelayS": self.maximumRetryDelayS,
                 "retryStatusCodes": self.retryStatusCodes,
                 **kwargs,
-            }
+            },
         )
 
     def post(
@@ -487,8 +587,8 @@ class ApiDriver:
                 "initialRetryDelayS": self.initialRetryDelayS,
                 "maximumRetryDelayS": self.maximumRetryDelayS,
                 "retryStatusCodes": self.retryStatusCodes,
-                **kwargs
-            }
+                **kwargs,
+            },
         )
 
     def put(
@@ -523,7 +623,7 @@ class ApiDriver:
                 "maximumRetryDelayS": self.maximumRetryDelayS,
                 "retryStatusCodes": self.retryStatusCodes,
                 **kwargs,
-            }
+            },
         )
 
     def delete(self, path: str, params=None, **kwargs) -> requests.Response:
@@ -553,5 +653,5 @@ class ApiDriver:
                 "maximumRetryDelayS": self.maximumRetryDelayS,
                 "retryStatusCodes": self.retryStatusCodes,
                 **kwargs,
-            }
+            },
         )
