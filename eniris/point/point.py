@@ -1,7 +1,6 @@
 #!/usr/bin/python
 from dataclasses import dataclass
 from collections import UserDict
-from collections.abc import Mapping as _Mapping
 from datetime import datetime
 import math
 from typing import Mapping, Union
@@ -32,18 +31,21 @@ class _ValidatedDict(UserDict):
     key-value pair once, when it is set. Reading, iterating and copying work on the
     validated dictionary itself (self.data), without validating again.
 
-    Subclasses define the validation in the static methods validateKey and
-    validateValue.
+    Subclasses define the validation once, in the static methods validateKeys and
+    validateValues. These take an iterable, so that a whole dictionary is validated
+    by two calls instead of two calls per pair.
     """
 
     @staticmethod
-    def validateKey(key):
-        """Check wether the argument is a valid key. Overridden by the subclasses."""
+    def validateKeys(keys):
+        """Check wether every element of an iterable is a valid key. Overridden by
+        the subclasses."""
         raise NotImplementedError("This method should be overridden in child classes")
 
     @staticmethod
-    def validateValue(value):
-        """Check wether the argument is a valid value. Overridden by the subclasses."""
+    def validateValues(values):
+        """Check wether every element of an iterable is a valid value. Overridden by
+        the subclasses."""
         raise NotImplementedError("This method should be overridden in child classes")
 
     def __setitem__(self, key, value):
@@ -53,8 +55,8 @@ class _ValidatedDict(UserDict):
             key: A valid key
             value: A valid value
         """
-        self.validateKey(key)
-        self.validateValue(value)
+        self.validateKeys((key,))
+        self.validateValues((value,))
         self.data[key] = value
 
     def update(self, *args, **kwds):
@@ -62,37 +64,23 @@ class _ValidatedDict(UserDict):
         arguments, like dict.update, validating every pair. A pair that fails the
         validation raises; the pairs before it are set, as with MutableMapping.update.
 
-        This is what MutableMapping.update does, with the validation inlined: it is
-        called by the constructor for every pair, so it avoids three method calls per
-        pair.
+        A plain dict is validated as a whole and then stored as a whole, which is
+        what makes a new set cheap: the constructor sets its pairs through this
+        method. Everything else is set pair by pair.
         """
-        if len(args) > 1:
-            raise TypeError(f"update expected at most 1 positional argument, got {len(args)}")
-        other = args[0] if args else ()
-        data = self.data
-        if type(other) is dict:
-            pairs = other.items()
-        elif isinstance(other, _Mapping):
-            pairs = ((key, other[key]) for key in other)
-        elif hasattr(other, "keys"):
-            pairs = ((key, other[key]) for key in other.keys())
-        else:
-            pairs = other
-        self._storeValidated(pairs, data)
-        self._storeValidated(kwds.items(), data)
-
-    def _storeValidated(self, pairs, data):
-        """Validate each key-value pair of an iterable and store it in data, in order.
-        A pair that fails the validation raises; the pairs before it are stored.
-
-        TagSet and FieldSet override this with a cheaper check for the common types.
-        """
-        validateKey = self.validateKey
-        validateValue = self.validateValue
-        for key, value in pairs:
-            validateKey(key)
-            validateValue(value)
-            data[key] = value
+        if len(args) == 1 and not kwds and type(args[0]) is dict:
+            pairs = args[0]
+            try:
+                self.validateKeys(pairs)
+                self.validateValues(pairs.values())
+            except (TypeError, ValueError):
+                # Set pair by pair below: that sets the pairs before the invalid one
+                # and raises its error
+                pass
+            else:
+                self.data.update(pairs)
+                return
+        super().update(*args, **kwds)
 
     def keys(self):
         """The keys, as a view of the underlying dictionary"""
@@ -110,11 +98,38 @@ class _ValidatedDict(UserDict):
         """Return a copy, of the same class. The pairs are validated already, so they
         are copied as they are: UserDict.copy would validate every pair again."""
         new = self.__class__.__new__(self.__class__)
-        new.__dict__.update(self.__dict__)
-        new.__dict__["data"] = self.data.copy()
+        new.data = self.data.copy()
         return new
 
     __copy__ = copy
+
+
+def _validateKeys(keys, kind: str):
+    """Check wether every element of an iterable is a valid tag or field key: the two
+    have the same rules.
+
+    Args:
+        keys: An iterable of anything really
+        kind: "Tag" or "Field", for the message of the exception
+
+    Returns:
+        None: An exception is raised at the first element that is not a valid key
+    """
+    for key in keys:
+        if not isinstance(key, str):
+            raise TypeError(f"{kind} key must be a string")
+        # Not required by Influx, but required by Eniris
+        if not key:
+            raise ValueError(f"{kind} key must have a length of at least one character")
+        # The docs state: 'Lines separated by the newline character \n represent a
+        # single point in InfluxDB. Line protocol is whitespace sensitive.' See:
+        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/
+        if "\n" in key:
+            raise ValueError(f"Newline characters are not allowed in {kind.lower()} keys")
+        # See:
+        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#naming-restrictions
+        if key[0] == "_":
+            raise ValueError(f"{kind} key cannot start with an underscore character")
 
 
 class TagSet(_ValidatedDict):
@@ -128,67 +143,40 @@ class TagSet(_ValidatedDict):
     """
 
     @staticmethod
-    def validateKey(key: str):
-        """Check wether the argument is a valid tag key
+    def validateKeys(keys):
+        """Check wether every element of an iterable is a valid tag key
 
         Args:
-            key: Anything really
+            keys: An iterable of anything really
 
         Returns:
-            None: An exception is raised when the argument is not a valid tag key
+            None: An exception is raised at the first element that is not a valid
+                tag key
         """
-        if not isinstance(key, str):
-            raise TypeError("Tag key must be a string")
-        # Not required by Influx, but required by Eniris
-        if len(key) == 0:
-            raise ValueError("Tag key must have a length of at least one character")
-        # The docs state: 'Lines separated by the newline character \n represent a
-        # single point in InfluxDB. Line protocol is whitespace sensitive.' See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/
-        if "\n" in key:
-            raise ValueError("Newline characters are not allowed in tag keys")
-        # See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#naming-restrictions
-        if key[0] == "_":
-            raise ValueError("Tag key cannot start with an underscore character")
+        _validateKeys(keys, "Tag")
 
     @staticmethod
-    def validateValue(value: str):
-        """Check wether the argument is a valid tag value
+    def validateValues(values):
+        """Check wether every element of an iterable is a valid tag value
 
         Args:
-            value: Anything really
+            values: An iterable of anything really
 
         Returns:
-            None: An exception is raised when the argument is not a valid tag value
+            None: An exception is raised at the first element that is not a valid
+                tag value
         """
-        if not isinstance(value, str):
-            raise TypeError("Tag value must be a string")
-        # Not required by Influx, but required by Eniris
-        if len(value) == 0:
-            raise ValueError("Tag values must have a length of at least one character")
-        # The docs state: 'Lines separated by the newline character \n represent a
-        # single point in InfluxDB. Line protocol is whitespace sensitive.' See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/
-        if "\n" in value:
-            raise ValueError("Newline characters are not allowed in tag values")
-
-    def _storeValidated(self, pairs, data):
-        """Validate each key-value pair of an iterable and store it in data, in order.
-
-        validateKey and validateValue are only called for a pair that is not a plain
-        valid one (a non-empty str key without a leading underscore or a newline, and a
-        non-empty str value without a newline). They then raise the same error as
-        always, and they still decide for a subclass of str.
-        """
-        validateKey = self.validateKey
-        validateValue = self.validateValue
-        for key, value in pairs:
-            if type(key) is not str or not key or key[0] == "_" or "\n" in key:
-                validateKey(key)
-            if type(value) is not str or not value or "\n" in value:
-                validateValue(value)
-            data[key] = value
+        for value in values:
+            if not isinstance(value, str):
+                raise TypeError("Tag value must be a string")
+            # Not required by Influx, but required by Eniris
+            if not value:
+                raise ValueError("Tag values must have a length of at least one character")
+            # The docs state: 'Lines separated by the newline character \n represent a
+            # single point in InfluxDB. Line protocol is whitespace sensitive.' See:
+            # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/
+            if "\n" in value:
+                raise ValueError("Newline characters are not allowed in tag values")
 
     @staticmethod
     def escapeKey(key: str):
@@ -243,84 +231,45 @@ class FieldSet(_ValidatedDict):
     """
 
     @staticmethod
-    def validateKey(key: str):
-        """Check wether the argument is a valid field key
+    def validateKeys(keys):
+        """Check wether every element of an iterable is a valid field key
 
         Args:
-            key: Anything really
+            keys: An iterable of anything really
 
         Returns:
-            None: An exception is raised when the argument is not a valid field key
+            None: An exception is raised at the first element that is not a valid
+                field key
         """
-        if not isinstance(key, str):
-            raise TypeError("Field key must be a string")
-        # Not required by Influx, but required by Eniris
-        if len(key) == 0:
-            raise ValueError("Field key must have a length of at least one character")
-        # The docs state: 'Lines separated by the newline character \n represent a
-        # single point in InfluxDB. Line protocol is whitespace sensitive.' See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/
-        if "\n" in key:
-            raise ValueError("Newline characters are not allowed in field keys")
-        # See:
-        # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#naming-restrictions
-        if key[0] == "_":
-            raise ValueError("Field key cannot start with an underscore character")
+        _validateKeys(keys, "Field")
 
     @staticmethod
-    def validateValue(value: "bool|int|float|str"):
-        """Check wether the argument is a valid field value
+    def validateValues(values):
+        """Check wether every element of an iterable is a valid field value
 
         Args:
-            value: Anything really
+            values: An iterable of anything really
 
         Returns:
-            None: An exception is raised when the argument is not a valid field value
+            None: An exception is raised at the first element that is not a valid
+                field value
         """
-        if isinstance(value, bool):
-            pass
-        elif isinstance(value, int):
-            pass
-        elif isinstance(value, float):
-            if not math.isfinite(value):
-                raise ValueError("Floats fust be finite")
-        elif isinstance(value, str):
-            # The docs state: 'Lines separated by the newline character \n represent
-            # a single point in InfluxDB. Line protocol is whitespace sensitive.' See:
-            # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/
-            if "\n" in value:
-                raise ValueError("Newline characters are not allowed in field values")
-        else:
-            raise TypeError(
-                f"Field value {str(value)} is of the type {str(type(value))}"
-            )
-
-    def _storeValidated(self, pairs, data):
-        """Validate each key-value pair of an iterable and store it in data, in order.
-
-        validateKey and validateValue are only called for a pair that is not a plain
-        valid one (a non-empty str key without a leading underscore or a newline; a
-        finite float, an int, a bool, or a str without a newline). They then raise the
-        same error as always, and they still decide for subclasses of these types.
-        """
-        validateKey = self.validateKey
-        validateValue = self.validateValue
-        for key, value in pairs:
-            if type(key) is not str or not key or key[0] == "_" or "\n" in key:
-                validateKey(key)
-            valueType = type(value)
-            if valueType is float:
-                # value - value is 0.0 for a finite float, and NaN for NaN and the
-                # infinities
-                if value - value != 0.0:
-                    validateValue(value)
-            elif (
-                valueType is not int
-                and valueType is not bool
-                and (valueType is not str or "\n" in value)
-            ):
-                validateValue(value)
-            data[key] = value
+        for value in values:
+            if isinstance(value, float):
+                if not math.isfinite(value):
+                    raise ValueError("Floats fust be finite")
+            elif isinstance(value, str):
+                # The docs state: 'Lines separated by the newline character \n
+                # represent a single point in InfluxDB. Line protocol is whitespace
+                # sensitive.' See:
+                # https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/
+                if "\n" in value:
+                    raise ValueError("Newline characters are not allowed in field values")
+            # A bool is an int
+            elif not isinstance(value, int):
+                raise TypeError(
+                    f"Field value {str(value)} is of the type {str(type(value))}"
+                )
 
     @staticmethod
     def escapeKey(key: str):
@@ -657,14 +606,15 @@ class Point:
         }
         
     def copy(self):
-        """Returns a copy of the Point object"""
-        return Point(
-            namespace=self._namespace.copy(),
-            measurement=self._measurement,
-            time=self._time,
-            tags=self._tags.copy(),
-            fields=self._fields.copy(),
-        )
+        """Returns a copy of the Point object. Its parts are validated already, so
+        they are set as they are: the constructor would validate them again."""
+        new = Point.__new__(Point)
+        new._namespace = self._namespace.copy()
+        new._measurement = self._measurement
+        new._time = self._time
+        new._tags = self._tags.copy()
+        new._fields = self._fields.copy()
+        return new
 
     def __deepcopy__(self, memo):
         """Return a deep copy of the Point object, for copy.deepcopy

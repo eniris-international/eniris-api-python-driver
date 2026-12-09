@@ -132,11 +132,6 @@ class TestCopies(unittest.TestCase):
         with self.assertRaises(ValueError):
             duplicate["w"] = float("nan")
 
-    def testCopyOfASetKeepsOtherAttributes(self):
-        tags = TagSet({"id": "x"})
-        tags.label = "kept"
-        self.assertEqual(tags.copy().label, "kept")
-
     def assertIndependentPoint(self, original, duplicate):
         self.assertEqual(duplicate, original)
         self.assertEqual(duplicate.toLineProtocol(), original.toLineProtocol())

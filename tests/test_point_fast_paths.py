@@ -48,8 +48,8 @@ def escapeFieldValueAsBefore(value):
 
 
 class TestValidationOfOtherTypes(unittest.TestCase):
-    """Plain valid pairs skip validateKey and validateValue; all others still go
-    through them, with the same error."""
+    """A dictionary is validated as a whole, by validateKeys and validateValues. An
+    invalid pair gives the same error as those two give for its key and its value."""
 
     def testSameErrorAsTheValidators(self):
         cases = [
@@ -78,8 +78,8 @@ class TestValidationOfOtherTypes(unittest.TestCase):
         for cls, key, value in cases:
             with self.subTest(cls=cls.__name__, key=key, value=value):
                 with self.assertRaises((TypeError, ValueError)) as direct:
-                    cls.validateKey(key)
-                    cls.validateValue(value)
+                    cls.validateKeys((key,))
+                    cls.validateValues((value,))
                 with self.assertRaises(type(direct.exception)) as built:
                     cls({key: value})
                 self.assertEqual(str(built.exception), str(direct.exception))
